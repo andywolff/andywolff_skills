@@ -1,81 +1,70 @@
 ---
 name: run-android-instrumented-tests-local-engine
 description: >-
-  Use this skill when the user wants to run Android instrumented tests using
-  a local engine compile via Gradle.
+  Compiles and runs Android Gradle instrumented tests against a local Flutter
+  Engine build on a connected Android device or emulator. Use when building
+  assembleDebugAndroidTest or running connectedDebugAndroidTest with local
+  engine Maven artifacts or resolving Gradle JDK version errors. Don't use for
+  host C++ or Dart engine unit tests (use validate-engine-pr) or Flutter Driver
+  tests (use run-flutter-driver-test).
 ---
 
 # Run Android Instrumented Tests with Local Engine
 
-Use this skill when you need to compile, resolve, and run native Android
-instrumented tests (e.g. `android_hardware_smoke_test`) against a local engine
-build on a connected Android device or emulator.
-
-Since running directly via Gradle (`./gradlew`) bypasses the `flutter` CLI
-tool, you must manually set up the local engine dependencies and
-configuration.
+Compile, resolve, and execute Android instrumented tests (such as `android_hardware_smoke_test`) against a local Flutter Engine build on a connected Android device or emulator. Because invoking `./gradlew` directly bypasses the `flutter` CLI, you must wire the local engine Maven repository and ABI arguments explicitly.
 
 ## Prerequisites
-1. You must have a compiled Android local engine (e.g. `android_debug_unopt_arm64`). If not compiled, build it first using the engine tool:
-   ```sh
-   # Run from the engine src root directory
-   et build -c android_debug_unopt_arm64
-   ```
-2. A connected Android device or emulator matching the compiled architecture (e.g. `arm64-v8a`).
 
----
+1. A compiled Android local engine matching the device architecture (for example, `android_debug_unopt_arm64` for `arm64-v8a`), built via `flutter-engine-build` (`et build -c android_debug_unopt_arm64`).
+2. A connected Android device or emulator matching that architecture.
 
-## Step-by-Step Execution Flow
+## 1. Set Up Local Maven Repository Layout
 
-### Step 1: Set Up Local Maven Repository Layout
-Gradle resolves dependencies dynamically, so you must populate a local Maven directory structure with the engine's compilation artifacts (`.jar`, `.pom`, and `maven-metadata.xml`).
+Gradle resolves engine dependencies dynamically, so populate a local Maven directory (such as `local_maven_repo/`) containing the engine's `.jar`, `.pom`, and `maven-metadata.xml` matching the engine version (`1.0.0-{sha}`).
 
-1. Define or create a local maven repo directory in the workspace (e.g. `local_maven_repo/`).
-2. Populate the Maven metadata and engine JARs/POMs matching the version of the engine (e.g. `1.0.0-<SHA>`).
-3. Add the local maven repo directory to your local `.gitignore` manually if needed, to avoid checking compiled binaries into Git:
-   ```sh
-   echo "/local_maven_repo/" >> android/.gitignore
-   ```
+Add the directory to local `.gitignore` if needed so compiled binaries stay untracked:
 
-### Step 2: Run Gradle Test Runner with Local Engine Arguments
-Execute the instrumented tests task via `./gradlew` from the target project's `android` subdirectory. 
+```bash
+echo "/local_maven_repo/" >> android/.gitignore
+```
 
-Pass the local maven repository, the path to the engine out directories, and specify the exact architecture (ABI) parameters:
+## 2. Run Gradle Test Runner with Local Engine Arguments
 
-```sh
+Execute `./gradlew` from the target project's `android/` subdirectory, passing the local Maven repository, engine output paths, and exact target ABI:
+
+```bash
 ./gradlew :app:connectedDebugAndroidTest \
-  -Plocal-engine-repo=<ABSOLUTE_PATH_TO_LOCAL_MAVEN_REPO> \
-  -Plocal-engine-out=<PATH_TO_ANDROID_OUT_DIR> \
-  -Plocal-engine-host-out=<PATH_TO_HOST_OUT_DIR> \
+  -Plocal-engine-repo={local_maven_repo_abs_path} \
+  -Plocal-engine-out={android_engine_out_path} \
+  -Plocal-engine-host-out={host_engine_out_path} \
   -Plocal-engine-build-mode=debug \
   -Ptarget-platform=android-arm64
 ```
 
 > [!IMPORTANT]
-> **ABI Restriction**: You **must** specify `-Ptarget-platform=android-arm64` (or the architecture matches your local engine compile). If omitted, Gradle will attempt to fetch engine dependency packages for other platforms (like `armeabi-v7a` or `x86_64`) which do not exist in your local Maven repository, causing resolution failures.
+> **ABI restriction:** Specify `-Ptarget-platform=android-arm64` (matching your local engine build). Without it, Gradle tries to resolve engine artifacts for other ABIs (such as `armeabi-v7a` or `x86_64`) that are absent from the local Maven repository.
 
----
+> [!NOTE]
+> **Gradle JDK compatibility:** If `./gradlew` fails during Groovy compilation due to an unsupported system default JDK version, set `JAVA_HOME` explicitly to a Gradle-supported JDK (such as Android Studio's bundled JBR) before invoking `./gradlew`.
 
-## Fast Local Iterations (Offline Mode)
-To iterate locally without network latency or when offline, you can split the Gradle build and execution phases using the `--offline` flag:
+## 3. Fast Local Iterations (Offline Mode)
 
-1. **Pre-compile the test APK online** (resolves and caches Maven dependencies once):
-   ```sh
-   ./gradlew :app:assembleDebugAndroidTest \
-     -Plocal-engine-repo=<ABSOLUTE_PATH_TO_LOCAL_MAVEN_REPO> \
-     -Plocal-engine-out=<PATH_TO_ANDROID_OUT_DIR> \
-     -Plocal-engine-host-out=<PATH_TO_HOST_OUT_DIR> \
-     -Plocal-engine-build-mode=debug \
-     -Ptarget-platform=android-arm64
-   ```
+Split build and execution to avoid repeated remote Maven resolution:
 
-2. **Execute tests offline** (bypasses all remote repository checks, significantly reducing execution latency):
-   ```sh
-   ./gradlew :app:connectedDebugAndroidTest --offline \
-     -Plocal-engine-repo=<ABSOLUTE_PATH_TO_LOCAL_MAVEN_REPO> \
-     -Plocal-engine-out=<PATH_TO_ANDROID_OUT_DIR> \
-     -Plocal-engine-host-out=<PATH_TO_HOST_OUT_DIR> \
-     -Plocal-engine-build-mode=debug \
-     -Ptarget-platform=android-arm64
-   ```
+```bash
+# Pre-compile the test APK online once:
+./gradlew :app:assembleDebugAndroidTest \
+  -Plocal-engine-repo={local_maven_repo_abs_path} \
+  -Plocal-engine-out={android_engine_out_path} \
+  -Plocal-engine-host-out={host_engine_out_path} \
+  -Plocal-engine-build-mode=debug \
+  -Ptarget-platform=android-arm64
 
+# Re-run tests offline:
+./gradlew :app:connectedDebugAndroidTest --offline \
+  -Plocal-engine-repo={local_maven_repo_abs_path} \
+  -Plocal-engine-out={android_engine_out_path} \
+  -Plocal-engine-host-out={host_engine_out_path} \
+  -Plocal-engine-build-mode=debug \
+  -Ptarget-platform=android-arm64
+```

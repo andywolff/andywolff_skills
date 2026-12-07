@@ -1,105 +1,67 @@
 ---
 name: led-staging-run
 description: >-
-  Use this skill when the user wants to trigger a staging run on LUCI (swarming)
-  for a new or existing test shard in a Flutter PR.
+  Triggers and monitors LUCI Swarming staging test runs for existing or new
+  Flutter PR shards via depot_tools led and bb collect, including Android
+  emulator contexts and prebuilt engine artifacts. Use when launching staging
+  or postsubmit-only Flutter CI shards for a PR. Don't use for local engine
+  builds or tests (use validate-engine-pr) or reading already-finished build
+  logs without launching a run.
 ---
 
-# Led Staging Run
+# LUCI Staging Run (`led`)
 
-Use this skill when you need to trigger a staging run on LUCI (swarming) for
-a new or existing test shard in a Flutter PR. For additional context, see
-[Running-Devicelab-Tests-For-PR.md](https://github.com/flutter/flutter/blob/main/docs/infra/Running-Devicelab-Tests-For-PR.md).
+Trigger and monitor LUCI staging runs for Flutter PR test shards using Chromium's `led` and `bb` tools from `depot_tools`.
 
 ## Prerequisites
-1. The `led` CLI tool must be installed (distributed as part of `depot_tools`). If `led auth-info` fails with an error mentioning `--fs_spool_path`, a different `led` binary is shadowing Chromium's `depot_tools/led` on `PATH`; invoke `<depot_tools>/led` explicitly or place `depot_tools` earlier in `PATH`.
-2. (Internal/Googlers) Verify SSO / LOAS credentials if targeting internal builders (since `led` commands depend on these certificates):
+
+1. Ensure Chromium's `led` (from `depot_tools`) is on `PATH`. If `led auth-info` fails with an unrecognized-flag or missing-argument error, a different `led` binary is shadowing `depot_tools/led` on `PATH`; invoke `{depot_tools}/led` directly or place `depot_tools` earlier in `PATH`.
+2. Ensure any required SSO credentials for restricted builders are active, then verify `led` authentication:
    ```bash
-   gcertstatus || gcert
-   # or
-   glogin status || glogin
-   ```
-3. Verify `led` authentication status or login:
-   ```bash
-   # Check authentication status
    led auth-info
-
-   # Login if not authenticated
-   led auth-login
+   # If not authenticated, ask the user to run: led auth-login
    ```
 
----
+## 1. Launch a Staging Run
 
-## Step-by-Step Execution Flow
+Check `.ci.yaml` for the target builder's `shard` and `contexts` properties before launching. `luci.flutter.staging` definitions frequently omit `shard` (causing `dev/bots/test.dart` to run the wrong default shard) and omit `contexts` (causing Android emulator shards to fail with `adb` not found).
 
-### Step 1: Running a Framework PR Staging Test
-For Framework PRs (changes under the `flutter/flutter` repository):
-
-#### Scenario A: The test/builder already exists on `main`
-If the builder is already registered on `main`, check `.ci.yaml` for its `shard` and `contexts` properties first. `luci.flutter.staging` definitions frequently omit `shard` (causing `dev/bots/test.dart` to run a wrong default shard) and omit `contexts` (causing Android emulator tests to fail with `adb` not found). Pass them explicitly whenever `.ci.yaml` sets them:
+Base pipeline (append conditional `led edit` flags from the table below before `led launch`):
 
 ```bash
-led get-builder 'luci.flutter.staging:<BUILDER_NAME>' \
-  | led edit -pa git_ref='refs/pull/<PR_NUMBER>/head' \
+led get-builder 'luci.flutter.staging:{builder_name}' \
+  | led edit -pa git_ref='refs/pull/{pr_number}/head' \
   | led edit -pa git_url='https://github.com/flutter/flutter' \
-  | led edit -pa shard='<SHARD_NAME>' \
+  | led edit -pa shard='{shard_name}' \
   | led launch
 ```
 
-For Android emulator or instrumented shards (such as `android_hardware_smoke_*_instrumented_tests`), also pass the `android_virtual_device` context matching the try builder in `.ci.yaml`:
-
-```bash
-led get-builder 'luci.flutter.staging:<BUILDER_NAME>' \
-  | led edit -pa git_ref='refs/pull/<PR_NUMBER>/head' \
-  | led edit -pa git_url='https://github.com/flutter/flutter' \
-  | led edit -pa shard='<SHARD_NAME>' \
-  | led edit -p 'contexts=["android_virtual_device"]' \
-  | led launch
-```
+| Scenario | Extra `led edit` Flag(s) | Why |
+| :--- | :--- | :--- |
+| Android emulator or instrumented shard | `led edit -p 'contexts=["android_virtual_device"]'` | Staging builder definitions often omit the AVD context required for `adb` and emulator startup. |
+| Brand-new shard only in PR's `.ci.yaml` | `led edit -pa task_name='{new_task_name}'` (cloning an existing builder of the same recipe) | The new builder does not yet exist on `main`. |
+| PR modifies files under `engine/` | `led edit -pa flutter_prebuilt_engine_version='{commit_sha}'` and `led edit -pa flutter_realm='flutter_archives_v2'` | Prevents 404 errors from content-aware engine hashes by pointing to prebuilt presubmit engine artifacts. |
 
 > [!NOTE]
-> `led edit-recipe-bundle` is only required if you are actively editing recipe code inside a checkout of the `recipes` repository. When running standard staging tests from the `flutter` repository, omit this step.
+> Omit `led edit-recipe-bundle` unless you are actively testing local edits inside a checkout of the Flutter `recipes` repository.
 
-#### Scenario B: The test/builder is brand new (only exists in the PR's `.ci.yaml`)
-If the builder does not yet exist on `main`, you must clone the definition of an existing builder of the same type/recipe (e.g., `Linux_mokey cubic_bezier_perf__e2e_summary` for `Linux_mokey` tests) and override the target task name using the `task_name` property:
+## 2. Wait for Prebuilt Engine Artifacts (Engine PRs Only)
+
+When a PR modifies `engine/`, wait for the matching host engine builder (such as `Linux linux_host_engine` or `Mac mac_host_engine`, not test-runner builders like `mac_unopt`) to finish archiving artifacts to `flutter_archives_v2` before launching framework staging shards:
+
 ```bash
-led get-builder 'luci.flutter.staging:<EXISTING_BUILDER_NAME>' \
-  | led edit -pa git_ref='refs/pull/<PR_NUMBER>/head' \
-  | led edit -pa git_url='https://github.com/flutter/flutter' \
-  | led edit -pa task_name='<NEW_TASK_NAME>' \
-  | led launch
+bb ls -t "buildset:sha/git/{commit_sha}"
+bb collect {host_engine_build_id}
 ```
 
-### Step 2: Running Staging Tests for PRs Modifying Engine Code
-When a PR modifies files under `engine/`, `bin/internal/update_engine_version.sh` computes a content-aware hash representing the unreleased engine code. Standalone staging framework shards will fail at `flutter config` with a 404 from Google Cloud Storage unless directed to the prebuilt engine artifacts published by presubmit builders.
+## 3. Monitor and Report Results
 
-1. **Verify or Wait for Engine Artifacts**:
-   Locate and monitor the host engine builders (such as `Mac mac_host_engine` or `Linux linux_host_engine`), which build and archive the engine binaries to `flutter_archives_v2`. Avoid tracking test-runner builders like `mac_unopt`, which execute unit tests after compilation:
-   ```bash
-   # Find engine builders for the commit
-   bb ls -t "buildset:sha/git/<COMMIT_SHA>"
+`led launch` outputs JSON containing the Buildbucket build ID and task URL. Watch the build in a background task and present the clickable CI URL (`https://ci.chromium.org/b/{build_id}`) to the user:
 
-   # Wait for the host engine builder to complete
-   bb collect <HOST_ENGINE_BUILD_ID>
-   ```
+```bash
+bb collect {build_id}
+```
 
-2. **Launch Staging Shards with Prebuilt Engine and Explicit Shard**:
-   Once the host engine builder completes, pass `flutter_prebuilt_engine_version`, `flutter_realm`, and the explicit `shard` (e.g., `shard='framework_tests'`) to prevent the drone recipe from defaulting to `build_tests`:
-   ```bash
-   led get-builder 'luci.flutter.staging:<BUILDER_NAME>' \
-     | led edit -pa git_ref='refs/pull/<PR_NUMBER>/head' \
-     | led edit -pa git_url='https://github.com/flutter/flutter' \
-     | led edit -pa shard='<SHARD_NAME>' \
-     | led edit -pa flutter_prebuilt_engine_version='<COMMIT_SHA>' \
-     | led edit -pa flutter_realm='flutter_archives_v2' \
-     | led launch
-   ```
+## References
 
-### Step 3: Output & Task Monitoring
-When `led launch` succeeds, it outputs JSON metadata containing a Swarming/Buildbucket task URL and build ID.
-
-1. **Watch the Build**: Use the `bb collect` command in a background task to block and wait for the builds to end:
-   ```bash
-   bb collect <BUILD_ID>
-   ```
-2. **Present Links**: Extract the Swarming task URL (e.g., `https://ci.chromium.org/b/...`) and present it directly to the user in your final response so they can easily click and monitor the build progress in their web browser.
+- [Running DeviceLab tests for a PR](https://github.com/flutter/flutter/blob/main/docs/infra/Running-Devicelab-Tests-For-PR.md)
