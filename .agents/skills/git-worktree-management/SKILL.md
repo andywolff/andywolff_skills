@@ -137,11 +137,18 @@ When switching branches or running multiple agents concurrently, use Git
 worktrees to prevent concurrent access conflicts. Each active branch/agent runs
 in its own dedicated worktree sibling directory.
 
-### Naming Preference
+### Naming and Parent-Directory Springboard Layout
 * **Naming**: The checkout worktree directory name should match the Git branch
   name (e.g., branch `my-feature` should be checked out in a directory named
   `my-feature` under the project sibling folder). This makes it easy to
   associate/map directories to active branches.
+* **Parent-directory springboard**: When working from a parent folder that
+  contains `flutter/` alongside sibling worktrees (rather than inside a Git
+  checkout), always pass `-C flutter` when running worktree commands:
+  ```sh
+  git -C flutter fetch upstream master
+  git -C flutter worktree add --no-track -b <branch> <branch> upstream/master
+  ```
 
 ### Symlinked Skills Setup
 
@@ -170,17 +177,34 @@ printf '{"sessionId":"%s","branch":"%s","state":"busy","lastHeartbeat":"%s"}\n' 
   > "$GIT_DIR/agent_session.json"
 ```
 
-## 5. Bootstrapping gclient in a Worktree
+## 5. Bootstrapping `.gclient` in an Engine Worktree
 
-When using Git worktrees for engine/framework development, the `.gclient`
-configuration file must be present at the root of the new worktree directory
-to ensure `gclient` can locate the solution root.
+Every sibling worktree that will sync or compile Flutter engine code **must**
+have its own `.gclient` file at the root of the worktree with `"name": "."`
+before running `gclient sync`.
 
-- If a `.gclient` file exists in the master or sibling checkout, copy it
-  to the root of the new worktree.
-- If no `.gclient` file is available, refer to the official
-  [Setting up the Engine development environment](https://github.com/flutter/flutter/wiki/Setting-up-the-Engine-development-environment#getting-the-source)
-  guide on the Flutter Wiki for how to configure and bootstrap `gclient`.
+> [!CAUTION]
+> **Do NOT rely on a parent-directory `.gclient`:** If `<worktree>/.gclient`
+> is missing, `gclient` walks up to the parent directory. When the parent
+> `.gclient` targets `"name": "flutter"`, `gclient sync` will silently hydrate
+> ~27 GB into the parent folder's `engine/src` instead of your worktree.
+
+Create `<worktree>/.gclient` immediately when setting up an engine worktree
+(note that `engine_build.dart` also bootstraps this file automatically if
+missing):
+
+```python
+solutions = [
+  {
+    "managed": False,
+    "name": ".",
+    "url": "https://github.com/flutter/flutter.git",
+    "custom_deps": {},
+    "deps_file": "DEPS",
+    "safesync_url": "",
+  },
+]
+```
 
 > [!NOTE]
 > **gclient sync Execution Time:**
