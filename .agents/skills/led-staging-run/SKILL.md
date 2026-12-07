@@ -12,7 +12,7 @@ a new or existing test shard in a Flutter PR. For additional context, see
 [Running-Devicelab-Tests-For-PR.md](https://github.com/flutter/flutter/blob/main/docs/infra/Running-Devicelab-Tests-For-PR.md).
 
 ## Prerequisites
-1. The `led` CLI tool must be installed (distributed as part of `depot_tools`).
+1. The `led` CLI tool must be installed (distributed as part of `depot_tools`). If `led auth-info` fails with an error mentioning `--fs_spool_path`, a different `led` binary is shadowing Chromium's `depot_tools/led` on `PATH`; invoke `<depot_tools>/led` explicitly or place `depot_tools` earlier in `PATH`.
 2. (Internal/Googlers) Verify SSO / LOAS credentials if targeting internal builders (since `led` commands depend on these certificates):
    ```bash
    gcertstatus || gcert
@@ -36,11 +36,24 @@ a new or existing test shard in a Flutter PR. For additional context, see
 For Framework PRs (changes under the `flutter/flutter` repository):
 
 #### Scenario A: The test/builder already exists on `main`
-If the builder is already registered on `main`, run:
+If the builder is already registered on `main`, check `.ci.yaml` for its `shard` and `contexts` properties first. `luci.flutter.staging` definitions frequently omit `shard` (causing `dev/bots/test.dart` to run a wrong default shard) and omit `contexts` (causing Android emulator tests to fail with `adb` not found). Pass them explicitly whenever `.ci.yaml` sets them:
+
 ```bash
 led get-builder 'luci.flutter.staging:<BUILDER_NAME>' \
   | led edit -pa git_ref='refs/pull/<PR_NUMBER>/head' \
   | led edit -pa git_url='https://github.com/flutter/flutter' \
+  | led edit -pa shard='<SHARD_NAME>' \
+  | led launch
+```
+
+For Android emulator or instrumented shards (such as `android_hardware_smoke_*_instrumented_tests`), also pass the `android_virtual_device` context matching the try builder in `.ci.yaml`:
+
+```bash
+led get-builder 'luci.flutter.staging:<BUILDER_NAME>' \
+  | led edit -pa git_ref='refs/pull/<PR_NUMBER>/head' \
+  | led edit -pa git_url='https://github.com/flutter/flutter' \
+  | led edit -pa shard='<SHARD_NAME>' \
+  | led edit -p 'contexts=["android_virtual_device"]' \
   | led launch
 ```
 

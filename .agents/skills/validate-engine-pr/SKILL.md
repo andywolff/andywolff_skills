@@ -60,7 +60,7 @@ python3 flutter/tools/gn --unoptimized --mac-cpu=arm64 --use-glfw-swiftshader
 ---
 
 ## Step 4: Compiling C++ and Dart Test Targets
-Do not rely on automated scripts (`run_tests.py`) to compile C++ or specialized OpenGLES targets. Use `et build` (or Ninja) to explicitly compile precisely what is needed.
+Do not rely on automated scripts (`run_tests.py`) to compile C++ or specialized OpenGLES targets. Use `et build` (or Ninja) to explicitly compile precisely what is needed. When working across parallel worktrees, wrap `et build`, `ninja`, and `gclient sync` through `engine_build.dart` (from the `flutter-engine-build` skill) to enforce disk-space hygiene and session leases.
 
 > [!TIP]
 > **GN Target Types (Source Sets vs. Executables):**
@@ -95,6 +95,25 @@ VK_DRIVER_FILES="${VULKAN_SDK}/share/vulkan/icd.d/MoltenVK_icd.json" \
 # (Optional) Restrict to Metal only to bypass GL/Vulkan translation errors:
 ./out/host_debug_unopt_arm64/impeller_unittests --gtest_filter="*Metal*"
 ```
+
+### Linux Headless Execution (SwiftShader + Xvfb + Vulkan Validation Layers)
+On headless Linux workstations, running `./out/host_debug_unopt/impeller_unittests` directly without SwiftShader ICD, Vulkan layer paths, and an Xvfb display aborts with `SIGABRT` (exit code 134). Build the `host_debug_unopt` target and run from the output directory with SwiftShader and `xvfb-run`:
+
+```bash
+# Build host unittests (via engine_build.dart if using parallel worktrees):
+et build -c host_debug_unopt //flutter/impeller:impeller_unittests
+
+# Run Vulkan and OpenGLES tests headlessly with Vulkan Validation Layers:
+(
+  cd engine/src/out/host_debug_unopt
+  VK_ICD_FILENAMES="$PWD/vk_swiftshader_icd.json" \
+  VK_LAYER_PATH="$PWD/vulkan-data" \
+  xvfb-run -a ./impeller_unittests --gtest_filter="*Vulkan*:*OpenGLES*"
+)
+```
+
+> [!NOTE]
+> **Android Gradle Builds on Linux:** If `./gradlew` fails in Groovy compilation because the system default `java` is JDK 27 or newer, set `JAVA_HOME` explicitly to a Gradle-supported JDK (such as Android Studio's bundled JBR or JDK 25) before invoking `./gradlew`.
 
 ---
 
