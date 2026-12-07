@@ -216,6 +216,9 @@ Future<void> main(List<String> args) async {
   }
 
   if (dryRun) {
+    if (needsRehydrate || isSyncCommand) {
+      _ensureWorktreeGclient(currentWorktreePath, dryRun: true);
+    }
     stdout.writeln(
       '[DRY RUN] Admission gate passed. Would run: ${commandArgs.join(' ')}',
     );
@@ -238,6 +241,10 @@ Future<void> main(List<String> args) async {
 
   int exitCode = 0;
   try {
+    if (needsRehydrate || isSyncCommand) {
+      _ensureWorktreeGclient(currentWorktreePath, dryRun: false);
+    }
+
     // Auto-rehydrate if dehydrated.
     if (needsRehydrate) {
       stdout.writeln(
@@ -901,7 +908,7 @@ Future<void> _sendHandoffRequest({
       ? ' Once released, notify session $requesterConversationId.'
       : '';
   final message =
-      'Disk space handoff request: worktree $requesterWorktree needs ~${neededGiB}G to stay above the 40G free-space floor, and $blockerWorktree is currently marked active by your session. If you are done compiling, please run `engine_build.dart --release --workspace $blockerWorktree`.$replyHint';
+      'Disk space handoff request: worktree $requesterWorktree needs ~${neededGiB}G to stay above the 40G free-space floor, and $blockerWorktree is currently marked active by your session. If you are done compiling, please run `engine_build.dart --release --workspace $blockerWorktree --session-id $targetConversationId --notify-waiters`.$replyHint';
   await _sendAgentMessage(
     targetConversationId,
     message,
@@ -1026,15 +1033,96 @@ void _deleteFileIfExists(String path) {
   }
 }
 
+const _defaultWorktreeGclient = '''solutions = [
+  {
+    "managed": False,
+    "name": ".",
+    "url": "https://github.com/flutter/flutter.git",
+    "custom_deps": {},
+    "deps_file": "DEPS",
+    "safesync_url": "",
+  },
+]
+''';
+
+void _ensureWorktreeGclient(String worktreePath, {required bool dryRun}) {
+  final gclientFile = File('$worktreePath/.gclient');
+  if (safeExists(gclientFile)) return;
+  if (dryRun) {
+    stdout.writeln(
+      '[DRY RUN] Would bootstrap missing ${baseName(worktreePath)}/.gclient (name: ".") so gclient sync stays isolated to this worktree.',
+    );
+    return;
+  }
+  gclientFile.writeAsStringSync(_defaultWorktreeGclient);
+  stdout.writeln(
+    'Bootstrapped missing .gclient (name: ".") in ${baseName(worktreePath)} so gclient sync stays isolated to this worktree.',
+  );
+}
+
+({String executable, Map<String, String>? environment}) _resolveBuildCommand(
+  String executable,
+  String workingDirectory,
+) {
+  final currentPath = Platform.environment['PATH'] ?? '';
+  final pathDirs = currentPath
+      .split(':')
+      .where((d) => d.isNotEmpty)
+      .toList();
+
+  bool foundOnPath(String bin) {
+    if (bin.contains('/')) return safeExists(File(bin));
+    for (final dir in pathDirs) {
+      if (safeExists(File('$dir/$bin'))) return true;
+    }
+    return false;
+  }
+
+  final home = Platform.environment['HOME'];
+  final depotToolsCandidates = <String>[
+    if (home != null && home.isNotEmpty) '$home/Projects/depot_tools',
+    if (home != null && home.isNotEmpty) '$home/depot_tools',
+  ];
+  String? extraDepotTools;
+  for (final dir in depotToolsCandidates) {
+    if (safeExists(Directory(dir)) && !pathDirs.contains(dir)) {
+      extraDepotTools = dir;
+      break;
+    }
+  }
+
+  var resolvedExecutable = executable;
+  if (!foundOnPath(executable)) {
+    if (executable == 'et') {
+      final localEt = '$workingDirectory/engine/src/flutter/bin/et';
+      if (safeExists(File(localEt))) {
+        resolvedExecutable = localEt;
+      }
+    } else if (extraDepotTools != null &&
+        safeExists(File('$extraDepotTools/$executable'))) {
+      resolvedExecutable = '$extraDepotTools/$executable';
+    }
+  }
+
+  Map<String, String>? env;
+  if (extraDepotTools != null) {
+    env = Map<String, String>.from(Platform.environment);
+    env['PATH'] = '$extraDepotTools:$currentPath';
+  }
+  return (executable: resolvedExecutable, environment: env);
+}
+
 Future<int> _streamCommand(
   String executable,
   List<String> args, {
   required String workingDirectory,
 }) async {
+  final resolved = _resolveBuildCommand(executable, workingDirectory);
   final proc = await Process.start(
-    executable,
+    resolved.executable,
     args,
     workingDirectory: workingDirectory,
+    environment: resolved.environment,
     mode: ProcessStartMode.inheritStdio,
   );
   return proc.exitCode;

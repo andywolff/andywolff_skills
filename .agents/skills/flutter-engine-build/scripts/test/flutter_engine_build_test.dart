@@ -417,5 +417,91 @@ entries = {
     }
   });
 
+  await asyncTest('engine_build.dart bootstraps missing .gclient before gclient sync', () async {
+    final tmp = Directory.systemTemp.createTempSync('engine_build_gclient_test_');
+    try {
+      // Simulate a parent .gclient that targets a different directory name ("flutter").
+      File('${tmp.path}/.gclient').writeAsStringSync(
+        'solutions = [{"managed": False, "name": "flutter"}]\n',
+      );
+      final wt = Directory('${tmp.path}/feature-sync');
+      Directory('${wt.path}/engine/src/flutter').createSync(recursive: true);
+      final initRes = await Process.run('git', <String>['init', wt.path]);
+      _expect(initRes.exitCode == 0, 'git init succeeded');
+
+      // Fake gclient on PATH that succeeds immediately if .gclient exists in cwd.
+      final binDir = Directory('${tmp.path}/bin')..createSync();
+      final fakeGclient = File('${binDir.path}/gclient')
+        ..writeAsStringSync(
+          '#!/bin/sh\ntest -f .gclient || exit 99\nexit 0\n',
+        );
+      final chmodRes = await Process.run('chmod', <String>['+x', fakeGclient.path]);
+      _expect(chmodRes.exitCode == 0, 'chmod fake gclient succeeded');
+
+      final engineBuildScript = File(
+        '${File(Platform.script.toFilePath()).parent.parent.path}/engine_build.dart',
+      ).resolveSymbolicLinksSync();
+
+      // Dry-run should report bootstrap without writing .gclient.
+      final dryRes = await Process.run(
+        Platform.resolvedExecutable,
+        <String>[
+          engineBuildScript,
+          '--workspace',
+          wt.path,
+          '--min-free-gb',
+          '0',
+          '--headroom-gb',
+          '0',
+          '--dry-run',
+          '--',
+          'gclient',
+          'sync',
+          '-D',
+        ],
+      );
+      _expect(dryRes.exitCode == 0, 'dry-run gclient sync succeeded');
+      _expect(
+        !File('${wt.path}/.gclient').existsSync(),
+        'dry-run must not write .gclient',
+      );
+
+      // Real run must bootstrap .gclient with name "." before invoking gclient.
+      final env = Map<String, String>.from(Platform.environment);
+      env['PATH'] = '${binDir.path}:${env['PATH'] ?? ''}';
+      final runRes = await Process.run(
+        Platform.resolvedExecutable,
+        <String>[
+          engineBuildScript,
+          '--workspace',
+          wt.path,
+          '--session-id',
+          'sync-test-1',
+          '--min-free-gb',
+          '0',
+          '--headroom-gb',
+          '0',
+          '--',
+          'gclient',
+          'sync',
+          '-D',
+        ],
+        environment: env,
+      );
+      _expect(
+        runRes.exitCode == 0,
+        'gclient sync run succeeded (stderr=${runRes.stderr})',
+      );
+      final wtGclient = File('${wt.path}/.gclient');
+      _expect(wtGclient.existsSync(), 'worktree .gclient was bootstrapped');
+      _expect(
+        wtGclient.readAsStringSync().contains('"name": "."'),
+        'worktree .gclient isolates solution to "."',
+      );
+    } finally {
+      tmp.deleteSync(recursive: true);
+    }
+  });
+
   stdout.writeln('All $passed tests passed!');
 }
