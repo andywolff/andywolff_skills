@@ -4,11 +4,73 @@
 set -e
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
-DEFAULT_SKILLS_REPO_ROOT="$(cd "$SCRIPT_DIR/../../.." && pwd -P)"
+DEFAULT_SKILLS_REPO_ROOT="$(cd "$SCRIPT_DIR/../../../.." && pwd -P)"
 DEFAULT_PARENT_DIR="$(cd "$DEFAULT_SKILLS_REPO_ROOT/.." && pwd -P)"
 
 SKILLS_REPO_ROOT="${SKILLS_REPO_ROOT:-$DEFAULT_SKILLS_REPO_ROOT}"
 PARENT_DIR="${PARENT_DIR:-$DEFAULT_PARENT_DIR}"
+
+# Support `--global [--config-dir <dir>] [--skills <a,b,c>]` to symlink curated
+# skills and rules directly into a global agent config directory (default:
+# ${AGENT_CONFIG_DIR:-$HOME/.gemini/config}) without per-worktree setup.
+if [ "$1" = "--global" ]; then
+  shift
+  CONFIG_DIR="${AGENT_CONFIG_DIR:-$HOME/.gemini/config}"
+  SELECTED_SKILLS=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --config-dir)
+        CONFIG_DIR="$2"
+        shift 2
+        ;;
+      --skills)
+        SELECTED_SKILLS="$2"
+        shift 2
+        ;;
+      *)
+        echo "Error: Unknown --global argument: $1" >&2
+        exit 1
+        ;;
+    esac
+  done
+
+  SKILLS_DEST="$CONFIG_DIR/skills"
+  RULES_DEST="$CONFIG_DIR/rules"
+  mkdir -p "$SKILLS_DEST" "$RULES_DEST"
+
+  echo "Linking personal skills into $SKILLS_DEST..."
+  if [ -n "$SELECTED_SKILLS" ]; then
+    IFS=',' read -r -a SKILL_LIST <<< "$SELECTED_SKILLS"
+    for skill_name in "${SKILL_LIST[@]}"; do
+      skill_path="$SKILLS_REPO_ROOT/.agents/skills/$skill_name"
+      if [ -d "$skill_path" ]; then
+        echo "  - $skill_name"
+        ln -sfn "$skill_path" "$SKILLS_DEST/$skill_name"
+      else
+        echo "Warning: Skill not found: $skill_path" >&2
+      fi
+    done
+  else
+    for skill_path in "$SKILLS_REPO_ROOT/.agents/skills"/*; do
+      if [ -d "$skill_path" ]; then
+        skill_name=$(basename "$skill_path")
+        echo "  - $skill_name"
+        ln -sfn "$skill_path" "$SKILLS_DEST/$skill_name"
+      fi
+    done
+  fi
+
+  echo "Linking rules into $RULES_DEST..."
+  for rule_file in writing-style.md communication.md flutter-engine-builds.md; do
+    if [ -f "$SKILLS_REPO_ROOT/$rule_file" ]; then
+      echo "  - $rule_file"
+      ln -sfn "$SKILLS_REPO_ROOT/$rule_file" "$RULES_DEST/$rule_file"
+    fi
+  done
+
+  echo "Done linking global skills and rules into $CONFIG_DIR."
+  exit 0
+fi
 
 # Parse optional parameter or auto-detect all worktrees
 TARGET_REPOS=()

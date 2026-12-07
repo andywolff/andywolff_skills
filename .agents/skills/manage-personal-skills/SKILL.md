@@ -60,6 +60,19 @@ To symlink (or re-symlink) all existing skills into a target repository worktree
 
 * `[target_repo_path]` is optional and defaults to the sibling `flutter` checkout (e.g. `../flutter`).
 
+## 2b. Symlinking Globally into Agent Config (Recommended for Multi-Worktree Setups)
+
+When working across freshly created sibling worktrees or from a parent springboard directory, symlink selected skills and standing rules once into your global agent config directory (default `${AGENT_CONFIG_DIR:-$HOME/.gemini/config}`):
+
+```sh
+# Link curated core skills and rules globally:
+.agents/skills/manage-personal-skills/scripts/symlink_all.sh --global \
+  --skills author-flutter-pr,flutter-engine-build,flutter-disk-cleanup,git-worktree-management,validate-engine-pr,led-staging-run,run-android-instrumented-tests-local-engine
+
+# Or link all skills in this repo globally:
+.agents/skills/manage-personal-skills/scripts/symlink_all.sh --global
+```
+
 ---
 
 ## 3. Linking External Skills Directories
