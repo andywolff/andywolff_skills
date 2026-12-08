@@ -1107,7 +1107,9 @@ void _ensureWorktreeGclient(String worktreePath, {required bool dryRun}) {
   Map<String, String>? env;
   if (extraDepotTools != null) {
     env = Map<String, String>.from(Platform.environment);
-    env['PATH'] = '$extraDepotTools:$currentPath';
+    env['PATH'] = currentPath.isEmpty
+        ? extraDepotTools
+        : '$currentPath:$extraDepotTools';
   }
   return (executable: resolvedExecutable, environment: env);
 }
