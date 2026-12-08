@@ -336,6 +336,54 @@ entries = {
         readJsonMap('${wt2.path}/.git/agent_session.json') == null,
         'PostToolUse ignores read-only run_command',
       );
+
+      // 8. PreToolUse scopes `git -C <host> worktree remove <target>` to <target>
+      final preRemoveUnleasedViaLeasedHost = await runHook('pre', <String, dynamic>{
+        'conversationId': 'sess-other',
+        'workspacePaths': <String>[tmp.path],
+        'toolCall': <String, dynamic>{
+          'name': 'run_command',
+          'args': <String, dynamic>{
+            'CommandLine':
+                'git -C ${wt.path} worktree remove ${wt2.path} && git -C ${wt.path} worktree prune',
+          },
+        },
+      });
+      _expect(
+        preRemoveUnleasedViaLeasedHost['decision'] == 'allow',
+        'PreToolUse allows removing unleased worktree via leased -C host repo',
+      );
+
+      final preRemoveLeasedTarget = await runHook('pre', <String, dynamic>{
+        'conversationId': 'sess-other',
+        'workspacePaths': <String>[tmp.path],
+        'toolCall': <String, dynamic>{
+          'name': 'run_command',
+          'args': <String, dynamic>{
+            'CommandLine': 'git -C ${wt2.path} worktree remove --force ${wt.path}',
+          },
+        },
+      });
+      _expect(
+        preRemoveLeasedTarget['decision'] == 'deny',
+        'PreToolUse denies removing worktree leased by another session',
+      );
+
+      final preCompoundRemoveAndRm = await runHook('pre', <String, dynamic>{
+        'conversationId': 'sess-other',
+        'workspacePaths': <String>[tmp.path],
+        'toolCall': <String, dynamic>{
+          'name': 'run_command',
+          'args': <String, dynamic>{
+            'CommandLine':
+                'git -C ${wt.path} worktree remove ${wt2.path} && rm -rf ${wt.path}/engine/src/out',
+          },
+        },
+      });
+      _expect(
+        preCompoundRemoveAndRm['decision'] == 'deny',
+        'PreToolUse still denies compound command with destructive rm on leased host',
+      );
     } finally {
       tmp.deleteSync(recursive: true);
     }

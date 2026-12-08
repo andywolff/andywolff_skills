@@ -369,6 +369,52 @@ Map<String, dynamic> _handleStop(
   return const <String, dynamic>{'decision': 'stop'};
 }
 
+List<Directory> _extractWorktreeRemoveTargets(
+  String cmd,
+  Map<String, dynamic> payload,
+) {
+  final rawWorkspaces = payload['workspacePaths'];
+  final workspacePaths = <Directory>[
+    if (rawWorkspaces is List)
+      for (final p in rawWorkspaces.whereType<String>()) Directory(p),
+  ];
+
+  final targets = <Directory>[];
+  final seen = <String>{};
+
+  void addIfWorktree(Directory dir) {
+    try {
+      if (!dir.existsSync()) return;
+      final resolved = Directory(dir.resolveSymbolicLinksSync());
+      if (seen.contains(resolved.path)) return;
+      if (_isFlutterWorktree(resolved)) {
+        seen.add(resolved.path);
+        targets.add(resolved);
+      }
+    } catch (_) {
+      // Skip inaccessible directories.
+    }
+  }
+
+  final pattern = RegExp(
+    r'\bworktree\s+remove\b((?:\s+(?:-f|--force|--))*)\s+(?:"([^"]+)"|'
+    r"'([^']+)'|([^\s;&|]+))",
+  );
+  for (final match in pattern.allMatches(cmd)) {
+    final raw = match.group(2) ?? match.group(3) ?? match.group(4);
+    if (raw == null || raw.isEmpty) continue;
+    if (raw.startsWith('/')) {
+      addIfWorktree(Directory(raw));
+    } else {
+      for (final ws in workspacePaths) {
+        addIfWorktree(Directory('${ws.path}/$raw'));
+      }
+      addIfWorktree(Directory(raw));
+    }
+  }
+  return targets;
+}
+
 Map<String, dynamic> _handlePreToolUse(
   Map<String, dynamic> payload,
   String sessionId,
@@ -378,7 +424,7 @@ Map<String, dynamic> _handlePreToolUse(
 
   // 1. Block lease release, dehydration, or destructive cleanup of worktrees
   // actively leased by another session.
-  final isLeaseMutation =
+  final isOtherLeaseMutation =
       (cmd.contains('engine_build.dart') &&
           RegExp(r'(--release|--dehydrate|--force)\b').hasMatch(cmd)) ||
       (cmd.contains('audit_disk.dart') &&
@@ -386,11 +432,31 @@ Map<String, dynamic> _handlePreToolUse(
       (RegExp(r'\brm\b').hasMatch(cmd) &&
           RegExp(
             r'(engine/src/out|\.gclient_entries|\.cipd|agent_session\.json)',
-          ).hasMatch(cmd)) ||
-      RegExp(r'\bgit\b[^\n]*\bworktree\s+remove\b').hasMatch(cmd);
+          ).hasMatch(cmd));
+  final isWorktreeRemove = RegExp(
+    r'\bgit\b[^\n]*\bworktree\s+remove\b',
+  ).hasMatch(cmd);
 
-  if (isLeaseMutation) {
-    final targets = _findCandidateWorktrees(payload);
+  if (isOtherLeaseMutation || isWorktreeRemove) {
+    final targets = <Directory>[];
+    if (isOtherLeaseMutation) {
+      targets.addAll(_findCandidateWorktrees(payload));
+    }
+    if (isWorktreeRemove) {
+      final removeTargets = _extractWorktreeRemoveTargets(cmd, payload);
+      if (removeTargets.isNotEmpty) {
+        final seenPaths = targets.map((d) => d.path).toSet();
+        for (final t in removeTargets) {
+          if (seenPaths.add(t.path)) {
+            targets.add(t);
+          }
+        }
+      } else if (!isOtherLeaseMutation) {
+        // Fail-safe: fall back to scanning all mentioned worktrees if the
+        // target path could not be parsed (e.g. shell variable expansion).
+        targets.addAll(_findCandidateWorktrees(payload));
+      }
+    }
     // If `--include-active` is passed to audit_disk.dart without scoping to a
     // single workspace, check every sibling worktree under workspacePaths.
     if (targets.isEmpty && cmd.contains('--include-active')) {
