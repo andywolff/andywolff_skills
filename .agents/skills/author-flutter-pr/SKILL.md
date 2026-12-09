@@ -51,13 +51,13 @@ Apply any agreed simplifications, re-run formatting, linting, and targeted tests
 
 ## 5. Multi-Model Adversarial Self-Review
 
-Before graduating a non-trivial PR from draft, run an independent adversarial review against the net diff and tests when in a multi-agent review session (or suggest starting one if the diff touches lifetimes or concurrency). Focus reviewers on:
+Before graduating a non-trivial PR from draft, run an independent adversarial review across two distinct top-tier model families at high reasoning effort when multi-model review tooling is available (or suggest running one if the diff touches lifetimes or concurrency). Give both reviewers the same comprehensive full-diff mandate rather than splitting concerns between them, and keep their reviews independent so neither anchors on the other. Ask both reviewers to perform a complete review of the net diff and tests with extra focus on:
 
 - Object lifetimes, teardown ordering, and cross-thread data races.
 - False-positive unit tests that would still pass if the fix were removed.
 - Cross-backend contract mismatches across graphics backends and degenerate or boundary inputs relevant to the subsystem.
 
-Fix any verified issues and re-run affected tests before requesting human review.
+Verify every reported issue directly in source code before changing code, note where both models converged, and re-run affected tests after applying fixes.
 
 ## 6. Draft Single-Commit PR Hygiene and Lease Release
 
