@@ -10,9 +10,10 @@ DEFAULT_PARENT_DIR="$(cd "$DEFAULT_SKILLS_REPO_ROOT/.." && pwd -P)"
 SKILLS_REPO_ROOT="${SKILLS_REPO_ROOT:-$DEFAULT_SKILLS_REPO_ROOT}"
 PARENT_DIR="${PARENT_DIR:-$DEFAULT_PARENT_DIR}"
 
-# Support `--global [--config-dir <dir>] [--skills <a,b,c>]` to symlink curated
-# skills and rules directly into a global agent config directory (default:
-# ${AGENT_CONFIG_DIR:-$HOME/.gemini/config}) without per-worktree setup.
+# Support `--global [--config-dir <dir>] [--skills <a,b,c>]` to register curated
+# skills in `skills.json` and symlink standing rules into a global agent config
+# directory (default: ${AGENT_CONFIG_DIR:-$HOME/.gemini/config}) without
+# per-worktree setup.
 if [ "$1" = "--global" ]; then
   shift
   CONFIG_DIR="${AGENT_CONFIG_DIR:-$HOME/.gemini/config}"
@@ -34,31 +35,72 @@ if [ "$1" = "--global" ]; then
     esac
   done
 
-  SKILLS_DEST="$CONFIG_DIR/skills"
+  SKILLS_SOURCE="$SKILLS_REPO_ROOT/.agents/skills"
+  SKILLS_JSON="$CONFIG_DIR/skills.json"
+  SKILLS_DIR="$CONFIG_DIR/skills"
   RULES_DEST="$CONFIG_DIR/rules"
-  mkdir -p "$SKILLS_DEST" "$RULES_DEST"
+  mkdir -p "$CONFIG_DIR" "$RULES_DEST"
 
-  echo "Linking personal skills into $SKILLS_DEST..."
-  if [ -n "$SELECTED_SKILLS" ]; then
-    IFS=',' read -r -a SKILL_LIST <<< "$SELECTED_SKILLS"
-    for skill_name in "${SKILL_LIST[@]}"; do
-      skill_path="$SKILLS_REPO_ROOT/.agents/skills/$skill_name"
-      if [ -d "$skill_path" ]; then
-        echo "  - $skill_name"
-        ln -sfn "$skill_path" "$SKILLS_DEST/$skill_name"
-      else
-        echo "Warning: Skill not found: $skill_path" >&2
-      fi
-    done
-  else
-    for skill_path in "$SKILLS_REPO_ROOT/.agents/skills"/*; do
-      if [ -d "$skill_path" ]; then
-        skill_name=$(basename "$skill_path")
-        echo "  - $skill_name"
-        ln -sfn "$skill_path" "$SKILLS_DEST/$skill_name"
-      fi
-    done
-  fi
+  echo "Registering personal skills in $SKILLS_JSON..."
+  python3 - "$SKILLS_JSON" "$SKILLS_SOURCE" "$SELECTED_SKILLS" "$SKILLS_DIR" <<'PY'
+import json
+import os
+import sys
+from pathlib import Path
+
+skills_json = Path(sys.argv[1])
+skills_source = os.path.normpath(sys.argv[2])
+selected_raw = sys.argv[3]
+skills_dir = Path(sys.argv[4])
+
+if skills_json.exists():
+    data = json.loads(skills_json.read_text(encoding="utf-8"))
+else:
+    data = {}
+
+entries = data.get("entries")
+if not isinstance(entries, list):
+    entries = []
+
+new_entry = {"path": skills_source}
+if selected_raw:
+    include_only = []
+    for skill_name in selected_raw.split(","):
+        skill_name = skill_name.strip()
+        if not skill_name:
+            continue
+        skill_path = Path(skills_source) / skill_name
+        if skill_path.is_dir():
+            print(f"  - {skill_name}")
+            include_only.append(skill_name)
+        else:
+            print(f"Warning: Skill not found: {skill_path}", file=sys.stderr)
+    new_entry["include_only"] = include_only
+else:
+    for child in sorted(Path(skills_source).iterdir()):
+        if child.is_dir():
+            print(f"  - {child.name}")
+
+replaced = False
+for idx, entry in enumerate(entries):
+    if isinstance(entry, dict) and os.path.normpath(entry.get("path", "")) == skills_source:
+        entries[idx] = new_entry
+        replaced = True
+        break
+if not replaced:
+    entries.append(new_entry)
+
+data["entries"] = entries
+skills_json.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+
+# Remove any legacy symlinks under config/skills/ pointing into this repo.
+if skills_dir.is_dir():
+    source_prefix = os.path.realpath(skills_source) + os.sep
+    for item in sorted(skills_dir.iterdir()):
+        if item.is_symlink() and os.path.realpath(item).startswith(source_prefix):
+            print(f"  - Removing legacy symlink: {item}")
+            item.unlink()
+PY
 
   echo "Linking rules into $RULES_DEST..."
   for rule_file in writing-style.md communication.md flutter-engine-builds.md; do
@@ -68,7 +110,7 @@ if [ "$1" = "--global" ]; then
     fi
   done
 
-  echo "Done linking global skills and rules into $CONFIG_DIR."
+  echo "Done registering global skills and linking rules in $CONFIG_DIR."
   exit 0
 fi
 
