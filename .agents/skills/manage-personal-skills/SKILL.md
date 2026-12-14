@@ -1,12 +1,12 @@
 ---
 name: manage-personal-skills
 description: >-
-  Scaffolds new personal agent skills and symlinks curated skills and standing
-  rules globally into agent config (--global) or per Git worktree. Use when
-  creating a new personal skill, linking skills and rules globally across
-  workspaces, or syncing repo-local skill symlinks. Don't use for managing Git
-  worktree branches (use git-worktree-management) or evaluating central catalog
-  skills.
+  Scaffolds new personal agent skills, registers curated skills in global
+  skills.json alongside standing rules (--global), or symlinks skills per Git
+  worktree. Use when creating a new personal skill, configuring skills and
+  rules globally across workspaces, or syncing repo-local skill symlinks.
+  Don't use for managing Git worktree branches (use git-worktree-management)
+  or evaluating central catalog skills.
 ---
 
 # Manage Personal Skills
@@ -25,20 +25,20 @@ dart {skill_dir}/scripts/create_skill.dart \
   --description "{capability_and_triggers}"
 ```
 
-## 2. Symlink Globally into Agent Config (Default)
+## 2. Register Globally in Agent Config (Default)
 
-For multi-worktree setups and parent springboard directories, link curated skills and standing rules once into your global agent config directory (default `${AGENT_CONFIG_DIR:-$HOME/.gemini/config}`). Globally linked skills keep their plain `{skill_name}` directory names and work automatically across freshly created worktrees without per-worktree setup:
+For multi-worktree setups and parent springboard directories, register curated skills in `{config_dir}/skills.json` and link standing rules into `{config_dir}/rules/` (default `${AGENT_CONFIG_DIR:-$HOME/.gemini/config}`). Using `skills.json` instead of symlinking under `{config_dir}/skills/` avoids symlink permission boundary denials while keeping plain `{skill_name}` discovery across freshly created worktrees without per-worktree setup:
 
 ```bash
-# Link a curated subset of skills plus standing rules globally:
+# Register a curated subset of skills in skills.json plus standing rules globally:
 {skill_dir}/scripts/symlink_all.sh --global \
   --skills {skill_a},{skill_b}
 
-# Or link every skill in the central repository globally:
+# Or register every skill in the central repository globally:
 {skill_dir}/scripts/symlink_all.sh --global
 ```
 
-Pass `--config-dir {config_dir}` to target a non-default agent configuration directory.
+Re-running `--global` updates this repository's entry in `skills.json` in place without disturbing other entries and removes any legacy symlinks under `{config_dir}/skills/` pointing into this repository. Pass `--config-dir {config_dir}` to target a non-default agent configuration directory.
 
 ## 3. Escape Hatch: Per-Worktree Repo-Local Symlinks
 
