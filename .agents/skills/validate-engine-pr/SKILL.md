@@ -42,8 +42,10 @@ Use `et build` as the default because it handles GN flag generation and RBE cach
 
 ### Linux (`host_debug_unopt`)
 
+Pass `--gn-args="--use-glfw-swiftshader"` so `impeller/BUILD.gn` builds `vk_swiftshader_icd.json` and `vulkan-data/` (or use `-c ci/host_debug_unopt_impeller_tests`):
+
 ```bash
-et build -c host_debug_unopt //flutter/impeller:impeller_unittests
+et build -c host_debug_unopt --gn-args="--use-glfw-swiftshader" //flutter/impeller:impeller_unittests
 ```
 
 ### macOS Apple Silicon (`host_debug_unopt_arm64`)
@@ -53,7 +55,7 @@ et build -c host_debug_unopt_arm64 --target impeller_dart_unittests --target flu
 ninja -C engine/src/out/host_debug_unopt_arm64 flutter/testing/dart flutter/lib/ui/fixtures/shaders:fixtures
 ```
 
-If you need custom GN flags that `et build` does not expose (for example, explicit `--use-glfw-swiftshader` on macOS), generate Ninja files manually as an escape hatch:
+Boolean GN flags such as `--use-glfw-swiftshader` can be passed directly via `et build --gn-args="--use-glfw-swiftshader"`. If you need non-boolean or custom GN flags that `et build` does not accept (such as `key=value` options or a custom `--target-dir`), generate Ninja files manually as an escape hatch:
 
 ```bash
 python3 engine/src/flutter/tools/gn --unoptimized --mac-cpu=arm64 --use-glfw-swiftshader
@@ -70,7 +72,8 @@ Running `./impeller_unittests` directly on headless Linux without SwiftShader IC
   cd engine/src/out/host_debug_unopt
   VK_ICD_FILENAMES="$PWD/vk_swiftshader_icd.json" \
   VK_LAYER_PATH="$PWD/vulkan-data" \
-  xvfb-run -a ./impeller_unittests --gtest_filter="*Vulkan*:*OpenGLES*"
+  VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation \
+  xvfb-run -a ./impeller_unittests --gtest_filter="*Vulkan*:*VK*:*GLES*"
 )
 ```
 
@@ -135,8 +138,8 @@ engine/src/flutter/bin/et format --dry-run
 engine/src/flutter/bin/et lint
 ```
 
-If `et lint` fails with `runtime_stage_types_flatbuffers.h file not found`, compile the default `host_debug` configuration first to generate flatbuffers headers:
+If `et lint` fails with `runtime_stage_types_flatbuffers.h file not found`, compile the Impeller test target in `host_debug` first to generate flatbuffers headers without building the entire engine:
 
 ```bash
-engine/src/flutter/bin/et build -c host_debug
+engine/src/flutter/bin/et build -c host_debug //flutter/impeller:impeller_unittests
 ```
