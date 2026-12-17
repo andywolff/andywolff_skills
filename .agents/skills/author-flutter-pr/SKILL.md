@@ -31,13 +31,15 @@ Apply these guardrails before pushing:
 - **Android and Kotlin:** Prefer positive SDK version checks (`Build.VERSION.SDK_INT >= ...`) over inverted early returns so Android Lint's `NewApi` check statically recognizes guarded APIs.
 - **Vulkan and hardware-buffer paths:** Verify both fixes and hardware repros with Vulkan Validation Layers (VVL) enabled and confirm zero validation errors before treating the change or repro as complete.
 - **Post-rebase diff check:** After every rebase or merge conflict resolution, inspect the full `git diff upstream/master...HEAD` before pushing to catch duplicate symbols or conflict leftovers.
+- **Reviewer suggestions and local verification:** When addressing a reviewer's concrete suggestion, implement it directly unless you verify a real compiler, linter, or behavioral flaw locally before proposing an alternative.
 
 ## 3. Test Quality, Negative Verification, and Golden Fixtures
 
 Every new or updated test must meet three standards:
 
 - **Negative verification:** Temporarily revert the production fix, rebuild, and confirm that every new regression test deterministically fails without the fix and passes once the fix is restored. Report the exact pre-fix failure mode (crash, assertion, or validation error).
-- **Explicit assertions:** Keep Setup, Act, and Assert clear and self-contained. Assert concrete postconditions rather than relying only on "does not crash," and avoid silencing meaningful return values (such as frame presentation or command submission results) with `[[maybe_unused]]` in tests.
+- **Explicit assertions and readability:** Keep test setup, action, and assertions clear without adding generic `// Setup.`, `// Act.`, or `// Assert.` comments or noisy temporary snapshot locals; write comments only when explaining domain-specific intent. Assert concrete postconditions rather than relying only on "does not crash," and avoid silencing meaningful return values (such as frame presentation or command submission results) with `[[maybe_unused]]` in tests.
+- **Prefer `gmock` in C++ engine tests:** Use GoogleMock (`MOCK_METHOD`, `NiceMock`) instead of hand-rolled mock subclasses when mocking existing C++ engine interfaces.
 - **Impeller golden and unit test style:** Avoid adding pixel-readback unit tests unless strictly necessary, as they are brittle and hard to read. Prefer crisp golden tests using high-contrast fixtures over soft or out-of-focus images so visual diffs stand out clearly, and visually inspect before-and-after PNG outputs.
 
 ## 4. Automatic Scope, Splitting, and Simplification Audit
