@@ -1,16 +1,19 @@
 ---
 name: pixel-diff-images
 description: >-
-  Use this skill when the user wants to compare two image files, crop regions
-  of interest (ROI), calculate channel deltas, and generate visual difference heatmaps.
+  Compares two PNG images pixel by pixel, crops regions of interest (ROI),
+  computes RGBA channel deltas and mismatch bounding boxes, and generates
+  magenta-on-grayscale visual diff heatmaps. Use when verifying rendering fixes,
+  investigating golden mismatches locally, or diffing exported GPU pass PNGs.
+  Don't use for capturing GPU frames (use debug-impeller-frames), downloading CI
+  goldens (use download-goldens), or running CI test suites.
 ---
 
 # Pixel Differential Image Analysis Guide
 
-Use this skill when you need to programmatically compare two PNG images
-(such as test goldens, screenshots, or local rendering artifacts), crop specific
-regions of interest (ROI), measure pixel error percentages, and output a visual
-diff heatmap.
+Use this skill when you need to programmatically compare two PNG images (such as test goldens, screenshots, or exported render pass attachments), crop specific regions of interest (ROI), measure pixel error percentages, and output a visual diff heatmap.
+
+In the commands below, `{skill_dir}` refers to the directory containing this `SKILL.md`.
 
 ---
 
@@ -27,12 +30,12 @@ diff heatmap.
 
 ## Running Differential Comparison
 
-### Option A: Standalone CLI Runner (Recommended)
+### Option A: Standalone Dart CLI Runner (Recommended)
 
-Fast, lightweight runner with no Flutter dependencies or compilation overhead:
+Zero-dependency pure-Dart runner supporting 8-bit non-interlaced PNGs (grayscale, RGB, RGBA, grayscale-alpha, and indexed) with no Pillow, macOS `sips`, or Flutter test harness overhead across Linux, macOS, and Windows:
 
 ```bash
-python3 .agents/skills/pixel-diff-images/scripts/diff_images.py \
+dart {skill_dir}/scripts/diff_images.dart \
   --baseline /path/to/baseline.png \
   --candidate /path/to/candidate.png \
   --diff /path/to/diff_heatmap.png \
@@ -41,7 +44,7 @@ python3 .agents/skills/pixel-diff-images/scripts/diff_images.py \
 
 ### Option B: Flutter Test Runner
 
-Run via `flutter test` within a Flutter package repository context:
+Run via `flutter test` within a Flutter package repository context (also supports non-PNG formats such as JPEG and WebP via Flutter's image codec):
 
 ```bash
 flutter test \
@@ -49,10 +52,8 @@ flutter test \
   --dart-define=CANDIDATE_PNG=/path/to/candidate.png \
   --dart-define=DIFF_PNG=/path/to/diff_heatmap.png \
   --dart-define=CROP_LTRB=0,0,100,100 \
-  .agents/skills/pixel-diff-images/scripts/compare_images.dart
+  {skill_dir}/scripts/compare_images.dart
 ```
-
-*(Note: In target repositories symlinked via `manage-personal-skills`, the directory path is `.agents/skills/personal-pixel-diff-images/...`)*
 
 ### Parameters:
 * **`--baseline` / `BASELINE_PNG`** *(required)*: Absolute or relative path to the baseline reference image.
@@ -65,21 +66,29 @@ flutter test \
 
 ## Output Metrics & Interpretation
 
-The tool outputs the following structured diagnostics to stdout and asserts zero mismatched pixels:
+The tool outputs the following structured diagnostics to stdout and exits `0` when all pixels are within threshold or `1` when pixels differ:
 
 ```text
 ------------------------------------------------------------
-Visual Diff Results:
+Visual Differential Results:
   Region Size:       50x50 (2500 px)
   Mismatched Pixels: 0 / 2500 (0.00%)
   Max Channel Delta: 0
 ------------------------------------------------------------
 ```
 
-* **Mismatched Pixels**: Count and percentage of pixels where any RGBA channel differs.
-* **Max Channel Delta**: The largest color/alpha delta ($0..255$) across all evaluated pixels.
+* **Mismatched Pixels**: Count and percentage of pixels where any RGBA channel differs beyond `--threshold`.
+* **Max Channel Delta**: The largest color/alpha delta (`0..255`) across all evaluated pixels.
 * **Diff Bounding Box**: Tightest rectangular bounding box enclosing all differing pixels.
 * **Diff Heatmap (`DIFF_PNG`)**:
   * **Magenta (`#FF0080`)**: Highlighted pixels that differ between baseline and candidate.
   * **Dimmed Grayscale**: Matching background context for instant visual orientation.
 * **Cropped Images**: When `CROP_LTRB` is set, isolated baseline and candidate crop PNGs are saved automatically for visual inspection.
+
+## Verification
+
+Run the standalone self-test to verify PNG encoding, decoding, cropping, and threshold behavior:
+
+```bash
+dart {skill_dir}/scripts/diff_images_test.dart
+```
