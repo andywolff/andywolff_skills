@@ -27,12 +27,12 @@ diff heatmap.
 
 ## Running Differential Comparison
 
-### Option A: Standalone CLI Runner (Recommended)
+### Option A: Standalone Dart CLI Runner (Recommended)
 
-Fast, lightweight runner with no Flutter dependencies or compilation overhead:
+Zero-dependency pure-Dart runner with no Pillow, macOS `sips`, or Flutter test harness overhead (works identically on Linux, macOS, and Windows):
 
 ```bash
-python3 .agents/skills/pixel-diff-images/scripts/diff_images.py \
+dart .agents/skills/pixel-diff-images/scripts/diff_images.dart \
   --baseline /path/to/baseline.png \
   --candidate /path/to/candidate.png \
   --diff /path/to/diff_heatmap.png \
