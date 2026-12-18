@@ -1,0 +1,982 @@
+"""RenderDoc backend adapter for Impeller frame debugging.
+
+Produces canonical Impeller frame summaries, event inspections, pixel histories,
+and PNG attachment exports from RenderDoc (.rdc) captures, and performs headless
+Linux Vulkan/OpenGLES captures against Impeller executables.
+"""
+
+from __future__ import annotations
+
+import atexit
+import json
+import os
+from pathlib import Path
+import shutil
+import signal
+import tempfile
+import time
+from typing import Any
+
+
+def _import_renderdoc():
+  try:
+    import renderdoc as rd  # type: ignore
+
+    return rd
+  except ImportError as exc:
+    raise RuntimeError(
+        "Could not import 'renderdoc' Python module. Ensure PYTHONPATH includes "
+        "the directory containing renderdoc.so and librenderdoc.so."
+    ) from exc
+
+
+def _find_librenderdoc(rd: Any) -> Path | None:
+  mod_file = getattr(rd, "__file__", None)
+  if mod_file:
+    candidate = Path(mod_file).resolve().parent / "librenderdoc.so"
+    if candidate.is_file():
+      return candidate
+  for env_dir in os.environ.get("PYTHONPATH", "").split(os.pathsep):
+    if not env_dir:
+      continue
+    candidate = Path(env_dir).expanduser().resolve() / "librenderdoc.so"
+    if candidate.is_file():
+      return candidate
+  return None
+
+
+def _write_hermetic_vk_layer(tmp_dir: Path, librenderdoc: Path) -> Path:
+  """Writes a temporary Vulkan implicit layer manifest for librenderdoc.so."""
+  manifest = {
+      "file_format_version": "1.1.2",
+      "layer": {
+          "name": "VK_LAYER_RENDERDOC_Capture",
+          "type": "GLOBAL",
+          "library_path": str(librenderdoc),
+          "api_version": "1.3.131",
+          "implementation_version": "39",
+          "description": "Debugging capture layer for RenderDoc",
+          "functions": {
+              "vkNegotiateLoaderLayerInterfaceVersion": (
+                  "VK_LAYER_RENDERDOC_CaptureNegotiateLoaderLayerInterfaceVersion"
+              ),
+              "vkGetInstanceProcAddr": (
+                  "VK_LAYER_RENDERDOC_CaptureGetInstanceProcAddr"
+              ),
+              "vkGetDeviceProcAddr": (
+                  "VK_LAYER_RENDERDOC_CaptureGetDeviceProcAddr"
+              ),
+          },
+          "pre_instance_functions": {
+              "vkEnumerateInstanceExtensionProperties": (
+                  "VK_LAYER_RENDERDOC_CaptureEnumerateInstanceExtensionProperties"
+              )
+          },
+          "instance_extensions": [
+              {"name": "VK_EXT_debug_utils", "spec_version": "1"}
+          ],
+          "device_extensions": [
+              {
+                  "name": "VK_EXT_debug_marker",
+                  "spec_version": "4",
+                  "entrypoints": [
+                      "vkDebugMarkerSetObjectTagEXT",
+                      "vkDebugMarkerSetObjectNameEXT",
+                      "vkCmdDebugMarkerBeginEXT",
+                      "vkCmdDebugMarkerEndEXT",
+                      "vkCmdDebugMarkerInsertEXT",
+                  ],
+              },
+              {
+                  "name": "VK_EXT_tooling_info",
+                  "spec_version": "1",
+                  "entrypoints": ["vkGetPhysicalDeviceToolPropertiesEXT"],
+              },
+          ],
+          "enable_environment": {"ENABLE_VULKAN_RENDERDOC_CAPTURE": "1"},
+          "disable_environment": {"DISABLE_VULKAN_RENDERDOC_CAPTURE": "1"},
+      },
+  }
+  manifest_path = tmp_dir / "renderdoc_capture.json"
+  manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+  return manifest_path
+
+
+def check_environment() -> dict[str, Any]:
+  """Checks RenderDoc Python availability and host tooling."""
+  result: dict[str, Any] = {
+      "backend": "renderdoc",
+      "xvfb_run": shutil.which("xvfb-run"),
+      "adb": shutil.which("adb"),
+      "ok": False,
+  }
+  try:
+    rd = _import_renderdoc()
+    result["version"] = rd.GetVersionString()
+    lib_path = _find_librenderdoc(rd)
+    result["librenderdoc"] = str(lib_path) if lib_path else None
+    info = rd.VulkanLayerRegistrationInfo()
+    result["vulkan_layer_needs_registration"] = bool(
+        rd.NeedVulkanLayerRegistration(info)
+    )
+    result["ok"] = True
+  except Exception as exc:  # pylint: disable=broad-except
+    result["error"] = str(exc)
+  return result
+
+
+def capture_frames(
+    executable: str,
+    workdir: str,
+    cmdline: str,
+    output_prefix: str,
+    *,
+    count: int = 1,
+    skip_frames: int = 1,
+    timeout_sec: float = 30.0,
+    env_overrides: dict[str, str] | None = None,
+    use_swiftshader: bool = True,
+) -> dict[str, Any]:
+  """Launches an Impeller binary under RenderDoc and captures frames."""
+  rd = _import_renderdoc()
+  exe_path = Path(executable).resolve()
+  work_path = Path(workdir).resolve()
+  out_prefix_path = Path(output_prefix).resolve()
+  out_prefix_path.parent.mkdir(parents=True, exist_ok=True)
+
+  tmp_layer_dir = Path(tempfile.mkdtemp(prefix="impeller_rd_layer_"))
+  _ensure_replay_initialised(rd)
+  pid = 0
+  try:
+    env_mods: list[Any] = []
+    lib_rd = _find_librenderdoc(rd)
+
+    def _add_env(
+        name: str, value: str, mod_type: Any = None, sep: Any = None
+    ) -> None:
+      mod = rd.EnvironmentModification()
+      mod.name = name
+      mod.value = value
+      mod.mod = mod_type if mod_type is not None else rd.EnvMod.Set
+      mod.sep = sep if sep is not None else rd.EnvSep.NoSep
+      env_mods.append(mod)
+
+    if lib_rd is not None:
+      _write_hermetic_vk_layer(tmp_layer_dir, lib_rd)
+      _add_env(
+          "VK_ADD_IMPLICIT_LAYER_PATH",
+          str(tmp_layer_dir),
+          rd.EnvMod.Append,
+          rd.EnvSep.Platform,
+      )
+      _add_env("ENABLE_VULKAN_RENDERDOC_CAPTURE", "1")
+
+    if use_swiftshader:
+      icd = work_path / "vk_swiftshader_icd.json"
+      if icd.is_file():
+        _add_env("VK_ICD_FILENAMES", str(icd))
+      vk_data = work_path / "vulkan-data"
+      if vk_data.is_dir():
+        _add_env(
+            "VK_LAYER_PATH",
+            str(vk_data),
+            rd.EnvMod.Append,
+            rd.EnvSep.Platform,
+        )
+
+    if env_overrides:
+      for k, v in env_overrides.items():
+        _add_env(k, v)
+
+    opts = rd.GetDefaultCaptureOptions()
+    opts.allowVSync = False
+    opts.captureCallstacks = False
+    opts.apiValidation = False
+
+    res = rd.ExecuteAndInject(
+        str(exe_path),
+        str(work_path),
+        cmdline,
+        env_mods,
+        str(out_prefix_path),
+        opts,
+        False,
+    )
+    if res.result != rd.ResultCode.Succeeded or res.ident == 0:
+      raise RuntimeError(
+          f"ExecuteAndInject failed: status={res.result}, ident={res.ident}"
+      )
+
+    tc = None
+    for _ in range(50):
+      tc = rd.CreateTargetControl("", res.ident, "impeller-frame-debug", True)
+      if tc is not None and tc.Connected():
+        break
+      time.sleep(0.1)
+
+    if tc is None or not tc.Connected():
+      raise RuntimeError(
+          f"Could not connect to RenderDoc target control on ident {res.ident}"
+      )
+
+    pid = tc.GetPID()
+    total_needed = skip_frames + count
+    tc.TriggerCapture(total_needed)
+
+    apis: list[str] = []
+    all_captures: list[dict[str, Any]] = []
+    deadline = time.time() + timeout_sec
+    while time.time() < deadline and tc.Connected():
+      msg = tc.ReceiveMessage(None)
+      if msg.type == rd.TargetControlMessageType.NewCapture:
+        all_captures.append({
+            "frame_number": int(msg.newCapture.frameNumber),
+            "path": str(msg.newCapture.path),
+        })
+        if len(all_captures) >= total_needed:
+          break
+      elif msg.type == rd.TargetControlMessageType.RegisterAPI:
+        apis.append(str(msg.apiUse.name))
+      elif msg.type == rd.TargetControlMessageType.Disconnected:
+        break
+      time.sleep(0.05)
+
+    tc.Shutdown()
+
+    if pid:
+      try:
+        os.kill(pid, signal.SIGTERM)
+      except OSError:
+        pass
+
+    kept = all_captures[skip_frames : skip_frames + count]
+    discarded = all_captures[:skip_frames]
+    for item in discarded:
+      try:
+        Path(item["path"]).unlink(missing_ok=True)
+      except OSError:
+        pass
+
+    if not kept:
+      raise RuntimeError(
+          f"No frames captured within {timeout_sec}s "
+          f"(apis={apis}, total_received={len(all_captures)})"
+      )
+
+    return {
+        "backend": "renderdoc",
+        "executable": str(exe_path),
+        "cmdline": cmdline,
+        "apis": apis,
+        "captures": kept,
+    }
+  finally:
+    if pid:
+      try:
+        os.kill(pid, signal.SIGKILL)
+      except OSError:
+        pass
+    shutil.rmtree(tmp_layer_dir, ignore_errors=True)
+
+
+_REPLAY_INITIALISED = False
+
+
+def _ensure_replay_initialised(rd: Any) -> None:
+  global _REPLAY_INITIALISED  # pylint: disable=global-statement
+  if not _REPLAY_INITIALISED:
+    rd.InitialiseReplay(rd.GlobalEnvironment(), [])
+    _REPLAY_INITIALISED = True
+    atexit.register(rd.ShutdownReplay)
+
+
+class _ReplaySession:
+  """Context manager for opening and closing a RenderDoc replay controller."""
+
+  def __init__(self, capture_path: str):
+    self.capture_path = str(Path(capture_path).resolve())
+    self.rd = _import_renderdoc()
+    self.cap = None
+    self.controller = None
+
+  def __enter__(self):
+    _ensure_replay_initialised(self.rd)
+    self.cap = self.rd.OpenCaptureFile()
+    status = self.cap.OpenFile(self.capture_path, "", None)
+    if status != self.rd.ResultCode.Succeeded:
+      self.cap.Shutdown()
+      raise RuntimeError(
+          f"Failed to open capture {self.capture_path}: {status}"
+      )
+    status, self.controller = self.cap.OpenCapture(
+        self.rd.ReplayOptions(), None
+    )
+    if status != self.rd.ResultCode.Succeeded:
+      self.cap.Shutdown()
+      raise RuntimeError(
+          f"Failed to open replay for {self.capture_path}: {status}"
+      )
+    return self.rd, self.cap, self.controller
+
+  def __exit__(self, exc_type, exc, tb):
+    if self.controller is not None:
+      self.controller.Shutdown()
+    if self.cap is not None:
+      self.cap.Shutdown()
+
+
+def _resource_name_map(controller: Any) -> dict[str, str]:
+  return {str(r.resourceId): r.name for r in controller.GetResources()}
+
+
+def _enum_name(enum_cls: Any, val: Any) -> str:
+  for name in dir(enum_cls):
+    if name.startswith("_"):
+      continue
+    try:
+      if getattr(enum_cls, name) == val:
+        return name
+    except Exception:  # pylint: disable=broad-except
+      continue
+  return str(val)
+
+
+def _walk_actions(
+    actions: Any,
+    sf: Any,
+    rd: Any,
+    marker_stack: list[str],
+    out: list[dict[str, Any]],
+) -> None:
+  for a in actions:
+    name = a.GetName(sf)
+    flags = a.flags
+    is_marker = bool(flags & rd.ActionFlags.PushMarker)
+    is_begin_pass = bool(flags & rd.ActionFlags.BeginPass)
+    next_stack = marker_stack + ([name] if (is_marker or is_begin_pass) else [])
+
+    entry = {
+        "eid": int(a.eventId),
+        "action_id": int(a.actionId),
+        "name": name,
+        "markers": list(marker_stack),
+        "is_draw": bool(flags & rd.ActionFlags.Drawcall),
+        "is_clear": bool(flags & rd.ActionFlags.Clear),
+        "is_copy": bool(flags & rd.ActionFlags.Copy),
+        "is_resolve": bool(flags & rd.ActionFlags.Resolve),
+        "is_dispatch": bool(flags & rd.ActionFlags.Dispatch),
+        "is_present": bool(flags & rd.ActionFlags.Present),
+        "is_begin_pass": is_begin_pass,
+        "num_indices": int(a.numIndices),
+        "num_instances": int(a.numInstances),
+        "outputs": [
+            str(oid) for oid in a.outputs if oid != rd.ResourceId.Null()
+        ],
+        "depth_out": (
+            str(a.depthOut) if a.depthOut != rd.ResourceId.Null() else None
+        ),
+    }
+    out.append(entry)
+    if a.children:
+      _walk_actions(a.children, sf, rd, next_stack, out)
+
+
+def _group_render_passes(
+    flat_actions: list[dict[str, Any]],
+    res_names: dict[str, str],
+) -> list[dict[str, Any]]:
+  """Groups flat actions into actual GPU render passes by pass/target boundaries."""
+  passes: list[dict[str, Any]] = []
+  current: dict[str, Any] | None = None
+  current_targets: tuple[Any, ...] | None = None
+
+  def _finalize(p: dict[str, Any]) -> None:
+    if p["draw_count"] > 0 or p["clear_count"] > 0:
+      if p["color_targets"]:
+        p["label"] = p["color_targets"][0]["name"]
+      elif p["depth_target"]:
+        p["label"] = p["depth_target"]["name"]
+      passes.append(p)
+
+  for a in flat_actions:
+    if not (
+        a["is_draw"]
+        or a["is_clear"]
+        or a["is_resolve"]
+        or a["is_begin_pass"]
+    ):
+      continue
+
+    outputs = tuple(a["outputs"])
+    depth_out = a["depth_out"]
+    targets = (outputs, depth_out)
+
+    # Start a new pass on explicit BeginPass or when non-empty targets change.
+    starts_new = a["is_begin_pass"] or (
+        current is None
+        or (targets != current_targets and (outputs or depth_out))
+    )
+
+    if starts_new:
+      if current is not None:
+        _finalize(current)
+      current_targets = targets if (outputs or depth_out) else None
+      current = {
+          "index": len(passes),
+          "label": a["name"],
+          "start_eid": a["eid"],
+          "end_eid": a["eid"],
+          "last_draw_eid": a["eid"] if a["is_draw"] else None,
+          "draw_count": 1 if a["is_draw"] else 0,
+          "clear_count": 1 if a["is_clear"] else 0,
+          "resolve_count": 1 if a["is_resolve"] else 0,
+          "color_targets": [
+              {"id": oid, "name": res_names.get(oid, oid)} for oid in outputs
+          ],
+          "depth_target": (
+              {"id": depth_out, "name": res_names.get(depth_out, depth_out)}
+              if depth_out
+              else None
+          ),
+          "draws": (
+              [{"eid": a["eid"], "name": a["name"], "markers": a["markers"]}]
+              if a["is_draw"]
+              else []
+          ),
+      }
+    else:
+      assert current is not None
+      if current_targets is None and (outputs or depth_out):
+        current_targets = targets
+        current["color_targets"] = [
+            {"id": oid, "name": res_names.get(oid, oid)} for oid in outputs
+        ]
+        current["depth_target"] = (
+            {"id": depth_out, "name": res_names.get(depth_out, depth_out)}
+            if depth_out
+            else None
+        )
+      current["end_eid"] = a["eid"]
+      if a["is_draw"]:
+        current["draw_count"] += 1
+        current["last_draw_eid"] = a["eid"]
+        current["draws"].append(
+            {"eid": a["eid"], "name": a["name"], "markers": a["markers"]}
+        )
+      if a["is_clear"]:
+        current["clear_count"] += 1
+      if a["is_resolve"]:
+        current["resolve_count"] += 1
+
+  if current is not None:
+    _finalize(current)
+  return passes
+
+
+def overview(capture_path: str) -> dict[str, Any]:
+  """Builds the canonical Impeller frame overview JSON from a .rdc capture."""
+  with _ReplaySession(capture_path) as (rd, _, controller):
+    sf = controller.GetStructuredFile()
+    api_props = controller.GetAPIProperties()
+    res_names = _resource_name_map(controller)
+
+    flat_actions: list[dict[str, Any]] = []
+    _walk_actions(controller.GetRootActions(), sf, rd, [], flat_actions)
+    passes = _group_render_passes(flat_actions, res_names)
+
+    textures = []
+    total_texture_bytes = 0
+    for t in controller.GetTextures():
+      tid = str(t.resourceId)
+      tbytes = int(t.byteSize)
+      total_texture_bytes += tbytes
+      textures.append({
+          "id": tid,
+          "name": res_names.get(tid, tid),
+          "width": int(t.width),
+          "height": int(t.height),
+          "depth": int(t.depth),
+          "mips": int(t.mips),
+          "ms_samp": int(t.msSamp),
+          "format": t.format.Name(),
+          "byte_size": tbytes,
+      })
+
+    buffers = []
+    total_buffer_bytes = 0
+    for b in controller.GetBuffers():
+      bid = str(b.resourceId)
+      bbytes = int(b.length)
+      total_buffer_bytes += bbytes
+      buffers.append({
+          "id": bid,
+          "name": res_names.get(bid, bid),
+          "byte_size": bbytes,
+      })
+
+    draw_actions = [a for a in flat_actions if a["is_draw"]]
+    return {
+        "schema_version": 1,
+        "backend": "renderdoc",
+        "capture_path": str(Path(capture_path).resolve()),
+        "graphics_api": _enum_name(rd.GraphicsAPI, api_props.pipelineType),
+        "summary": {
+            "render_pass_count": len(passes),
+            "draw_call_count": len(draw_actions),
+            "clear_count": sum(1 for a in flat_actions if a["is_clear"]),
+            "copy_count": sum(1 for a in flat_actions if a["is_copy"]),
+            "resolve_count": sum(1 for a in flat_actions if a["is_resolve"]),
+            "texture_count": len(textures),
+            "total_texture_bytes": total_texture_bytes,
+            "buffer_count": len(buffers),
+            "total_buffer_bytes": total_buffer_bytes,
+        },
+        "render_passes": passes,
+        "textures": textures,
+        "buffers": buffers,
+    }
+
+
+def _find_action_by_eid(
+    actions: list[dict[str, Any]], eid: int
+) -> dict[str, Any] | None:
+  for a in actions:
+    if a["eid"] == eid:
+      return a
+  return None
+
+
+def _serialize_shader_vars(rd: Any, variables: Any) -> list[dict[str, Any]]:
+  out = []
+  for v in variables:
+    vtype = _enum_name(rd.VarType, v.type)
+    item: dict[str, Any] = {"name": v.name, "type": vtype}
+    if v.members:
+      item["members"] = _serialize_shader_vars(rd, v.members)
+    else:
+      rows = int(v.rows)
+      cols = int(v.columns)
+      count = max(1, rows * cols)
+      if "Float" in vtype or "Half" in vtype:
+        vals = [round(float(v.value.f32v[i]), 6) for i in range(min(count, 16))]
+      elif "SInt" in vtype:
+        vals = [int(v.value.s32v[i]) for i in range(min(count, 16))]
+      else:
+        vals = [int(v.value.u32v[i]) for i in range(min(count, 16))]
+      item["value"] = vals[0] if len(vals) == 1 else vals
+    out.append(item)
+  return out
+
+
+def inspect_event(
+    capture_path: str, eid: int, *, include_disasm: bool = False
+) -> dict[str, Any]:
+  """Inspects pipeline state, uniforms, and shaders at a specific Event ID."""
+  with _ReplaySession(capture_path) as (rd, _, controller):
+    sf = controller.GetStructuredFile()
+    res_names = _resource_name_map(controller)
+    flat_actions: list[dict[str, Any]] = []
+    _walk_actions(controller.GetRootActions(), sf, rd, [], flat_actions)
+    action = _find_action_by_eid(flat_actions, eid)
+    if action is None:
+      raise RuntimeError(f"Event ID {eid} not found in {capture_path}")
+
+    controller.SetFrameEvent(eid, True)
+    pipe = controller.GetPipelineState()
+    api_type = controller.GetAPIProperties().pipelineType
+
+    vp = pipe.GetViewport(0)
+    sc = pipe.GetScissor(0)
+    blends = []
+    for b in pipe.GetColorBlends():
+      blends.append({
+          "enabled": bool(b.enabled),
+          "color_blend": {
+              "src": _enum_name(rd.BlendMultiplier, b.colorBlend.source),
+              "dst": _enum_name(rd.BlendMultiplier, b.colorBlend.destination),
+              "op": _enum_name(rd.BlendOperation, b.colorBlend.operation),
+          },
+          "alpha_blend": {
+              "src": _enum_name(rd.BlendMultiplier, b.alphaBlend.source),
+              "dst": _enum_name(rd.BlendMultiplier, b.alphaBlend.destination),
+              "op": _enum_name(rd.BlendOperation, b.alphaBlend.operation),
+          },
+          "write_mask": int(b.writeMask),
+      })
+
+    depth_stencil: dict[str, Any] = {}
+    if api_type == rd.GraphicsAPI.Vulkan:
+      vk = controller.GetVulkanPipelineState()
+      ds = vk.depthStencil
+      depth_stencil = {
+          "depth_test_enable": bool(ds.depthTestEnable),
+          "depth_write_enable": bool(ds.depthWriteEnable),
+          "depth_function": _enum_name(rd.CompareFunction, ds.depthFunction),
+          "stencil_test_enable": bool(ds.stencilTestEnable),
+          "front_face": {
+              "func": _enum_name(rd.CompareFunction, ds.frontFace.function),
+              "fail_op": _enum_name(rd.StencilOperation, ds.frontFace.failOperation),
+              "depth_fail_op": _enum_name(rd.StencilOperation, ds.frontFace.depthFailOperation),
+              "pass_op": _enum_name(rd.StencilOperation, ds.frontFace.passOperation),
+              "ref": int(ds.frontFace.reference),
+              "compare_mask": int(ds.frontFace.compareMask),
+              "write_mask": int(ds.frontFace.writeMask),
+          },
+      }
+    elif api_type == rd.GraphicsAPI.OpenGL:
+      gl = controller.GetGLPipelineState()
+      depth_stencil = {
+          "depth_test_enable": bool(gl.depthState.depthEnable),
+          "depth_write_enable": bool(gl.depthState.depthWrites),
+          "depth_function": _enum_name(rd.CompareFunction, gl.depthState.depthFunction),
+          "stencil_test_enable": bool(gl.stencilState.stencilEnable),
+          "front_face": {
+              "func": _enum_name(rd.CompareFunction, gl.stencilState.frontFace.function),
+              "ref": int(gl.stencilState.frontFace.reference),
+          },
+      }
+
+    shaders: dict[str, Any] = {}
+    for stage_name, stage in [
+        ("vertex", rd.ShaderStage.Vertex),
+        ("fragment", rd.ShaderStage.Fragment),
+        ("compute", rd.ShaderStage.Compute),
+    ]:
+      shader_id = pipe.GetShader(stage)
+      if shader_id == rd.ResourceId.Null():
+        continue
+      refl = pipe.GetShaderReflection(stage)
+      entry_point = pipe.GetShaderEntryPoint(stage)
+      stage_info: dict[str, Any] = {
+          "id": str(shader_id),
+          "name": res_names.get(str(shader_id), str(shader_id)),
+          "entry_point": entry_point,
+          "constant_buffers": [],
+      }
+      if refl is not None:
+        pipe_id = pipe.GetGraphicsPipelineObject()
+        for cb_idx, cb in enumerate(refl.constantBlocks):
+          try:
+            cb_bind = pipe.GetConstantBlock(stage, cb_idx, 0)
+            cb_vars = controller.GetCBufferVariableContents(
+                pipe_id,
+                shader_id,
+                stage,
+                entry_point,
+                cb_idx,
+                cb_bind.descriptor.resource,
+                cb_bind.descriptor.byteOffset,
+                cb_bind.descriptor.byteSize,
+            )
+            stage_info["constant_buffers"].append({
+                "name": cb.name,
+                "variables": _serialize_shader_vars(rd, cb_vars),
+            })
+          except Exception as exc:  # pylint: disable=broad-except
+            stage_info["constant_buffers"].append(
+                {"name": cb.name, "error": str(exc)}
+            )
+        if include_disasm:
+          targets = controller.GetDisassemblyTargets(True)
+          target = targets[0] if targets else ""
+          stage_info["disassembly"] = controller.DisassembleShader(
+              pipe_id, refl, target
+          )
+      shaders[stage_name] = stage_info
+
+    return {
+        "schema_version": 1,
+        "backend": "renderdoc",
+        "eid": eid,
+        "action": action,
+        "viewport": {
+            "x": float(vp.x),
+            "y": float(vp.y),
+            "width": float(vp.width),
+            "height": float(vp.height),
+            "min_depth": float(vp.minDepth),
+            "max_depth": float(vp.maxDepth),
+        },
+        "scissor": {
+            "x": int(sc.x),
+            "y": int(sc.y),
+            "width": int(sc.width),
+            "height": int(sc.height),
+            "enabled": bool(sc.enabled),
+        },
+        "depth_stencil": depth_stencil,
+        "color_blends": blends,
+        "shaders": shaders,
+    }
+
+
+def _find_target_texture_for_eid(
+    controller: Any, rd: Any, eid: int | None, texture_id: str | None
+) -> tuple[Any, int]:
+  sf = controller.GetStructuredFile()
+  flat_actions: list[dict[str, Any]] = []
+  _walk_actions(controller.GetRootActions(), sf, rd, [], flat_actions)
+
+  if eid is None:
+    draws = [a for a in flat_actions if a["is_draw"] and a["outputs"]]
+    if not draws:
+      raise RuntimeError("No draw calls with color outputs found in capture.")
+    eid = draws[-1]["eid"]
+
+  controller.SetFrameEvent(eid, True)
+  if texture_id:
+    for t in controller.GetTextures():
+      if str(t.resourceId) == texture_id:
+        return t.resourceId, eid
+    raise RuntimeError(f"Texture {texture_id} not found in capture.")
+
+  pipe = controller.GetPipelineState()
+  outputs = pipe.GetOutputTargets()
+  for out in outputs:
+    if out.resource != rd.ResourceId.Null():
+      return out.resource, eid
+  raise RuntimeError(f"No bound color target at EID {eid}.")
+
+
+def _format_pixel_value(val: Any) -> list[float]:
+  return [round(float(val.floatValue[i]), 6) for i in range(4)]
+
+
+def pixel_history(
+    capture_path: str,
+    x: int,
+    y: int,
+    *,
+    eid: int | None = None,
+    texture_id: str | None = None,
+) -> dict[str, Any]:
+  """Traces every draw call affecting pixel (x, y) on a target texture."""
+  with _ReplaySession(capture_path) as (rd, _, controller):
+    sf = controller.GetStructuredFile()
+    res_names = _resource_name_map(controller)
+    flat_actions: list[dict[str, Any]] = []
+    _walk_actions(controller.GetRootActions(), sf, rd, [], flat_actions)
+    action_by_eid = {a["eid"]: a for a in flat_actions}
+
+    tex_res_id, resolved_eid = _find_target_texture_for_eid(
+        controller, rd, eid, texture_id
+    )
+    sub = rd.Subresource(0, 0, 0)
+    mods = controller.PixelHistory(
+        tex_res_id, x, y, sub, rd.CompType.Typeless
+    )
+
+    events = []
+    for m in mods:
+      ev_id = int(m.eventId)
+      act = action_by_eid.get(ev_id)
+      events.append({
+          "eid": ev_id,
+          "name": act["name"] if act else f"EID {ev_id}",
+          "markers": act["markers"] if act else [],
+          "passed": bool(m.Passed()),
+          "failed_reasons": {
+              "scissor": bool(m.scissorClipped),
+              "backface": bool(m.backfaceCulled),
+              "depth_clip": bool(m.depthClipped),
+              "depth_test": bool(m.depthTestFailed),
+              "stencil_test": bool(m.stencilTestFailed),
+              "shader_discard": bool(m.shaderDiscarded),
+              "sample_masked": bool(m.sampleMasked),
+          },
+          "pre_mod": {
+              "rgba": _format_pixel_value(m.preMod.col),
+              "depth": round(float(m.preMod.depth), 6),
+              "stencil": int(m.preMod.stencil),
+          },
+          "shader_out": {
+              "rgba": _format_pixel_value(m.shaderOut.col),
+              "depth": round(float(m.shaderOut.depth), 6),
+          },
+          "post_mod": {
+              "rgba": _format_pixel_value(m.postMod.col),
+              "depth": round(float(m.postMod.depth), 6),
+              "stencil": int(m.postMod.stencil),
+          },
+      })
+
+    return {
+        "schema_version": 1,
+        "backend": "renderdoc",
+        "capture_path": str(Path(capture_path).resolve()),
+        "x": x,
+        "y": y,
+        "reference_eid": resolved_eid,
+        "texture": {
+            "id": str(tex_res_id),
+            "name": res_names.get(str(tex_res_id), str(tex_res_id)),
+        },
+        "events": events,
+    }
+
+
+def dump_attachments(
+    capture_path: str,
+    output_dir: str,
+    *,
+    eids: list[int] | None = None,
+    all_passes: bool = False,
+    all_rts: bool = False,
+) -> dict[str, Any]:
+  """Exports bound color attachments at target EIDs to PNG files."""
+  out_path = Path(output_dir).resolve()
+  out_path.mkdir(parents=True, exist_ok=True)
+
+  with _ReplaySession(capture_path) as (rd, _, controller):
+    sf = controller.GetStructuredFile()
+    res_names = _resource_name_map(controller)
+    flat_actions: list[dict[str, Any]] = []
+    _walk_actions(controller.GetRootActions(), sf, rd, [], flat_actions)
+    passes = _group_render_passes(flat_actions, res_names)
+
+    target_eids: list[tuple[int, str]] = []
+    if eids:
+      for e in eids:
+        target_eids.append((e, f"eid_{e}"))
+    elif all_passes:
+      for p in passes:
+        e = p["last_draw_eid"] or p["end_eid"]
+        safe_label = "".join(
+            c if c.isalnum() or c in ("-", "_") else "_"
+            for c in p["label"][:40]
+        ).strip("_")
+        target_eids.append((e, f"pass_{p['index']:02d}_eid_{e}_{safe_label}"))
+    else:
+      draws = [a for a in flat_actions if a["is_draw"] and a["outputs"]]
+      if not draws:
+        raise RuntimeError("No draw calls with color outputs found in capture.")
+      last = draws[-1]
+      target_eids.append((last["eid"], f"final_eid_{last['eid']}"))
+
+    exported = []
+    for ev_id, stem in target_eids:
+      controller.SetFrameEvent(ev_id, True)
+      pipe = controller.GetPipelineState()
+      outputs = [
+          o for o in pipe.GetOutputTargets() if o.resource != rd.ResourceId.Null()
+      ]
+      if not all_rts and outputs:
+        outputs = outputs[:1]
+      for idx, out in enumerate(outputs):
+        texsave = rd.TextureSave()
+        texsave.resourceId = out.resource
+        texsave.destType = rd.FileType.PNG
+        texsave.mip = 0
+        texsave.slice.sliceIndex = 0
+        texsave.alpha = rd.AlphaMapping.Preserve
+        suffix = f"_rt{idx}" if len(outputs) > 1 else ""
+        png_path = out_path / f"{stem}{suffix}.png"
+        ok = controller.SaveTexture(texsave, str(png_path))
+        exported.append({
+            "eid": ev_id,
+            "rt_index": idx,
+            "texture_id": str(out.resource),
+            "texture_name": res_names.get(str(out.resource), str(out.resource)),
+            "png_path": str(png_path),
+            "saved": bool(ok),
+        })
+
+    return {
+        "schema_version": 1,
+        "backend": "renderdoc",
+        "capture_path": str(Path(capture_path).resolve()),
+        "output_dir": str(out_path),
+        "exported": exported,
+    }
+
+
+def _cli_main() -> int:
+  import argparse
+  import sys
+
+  parser = argparse.ArgumentParser(description="Thin RenderDoc Python bridge.")
+  parser.add_argument("--result-file", required=True)
+  sub = parser.add_subparsers(dest="command", required=True)
+
+  sub.add_parser("check")
+
+  p_cap = sub.add_parser("capture")
+  p_cap.add_argument("--exe", required=True)
+  p_cap.add_argument("--workdir", default=None)
+  p_cap.add_argument("--args", default="")
+  p_cap.add_argument("--output-prefix", required=True)
+  p_cap.add_argument("--count", type=int, default=1)
+  p_cap.add_argument("--skip-frames", type=int, default=1)
+  p_cap.add_argument("--timeout", type=float, default=30.0)
+  p_cap.add_argument("--no-swiftshader", action="store_true")
+  p_cap.add_argument("--env", action="append", default=[])
+
+  p_ov = sub.add_parser("overview")
+  p_ov.add_argument("capture")
+
+  p_ins = sub.add_parser("inspect")
+  p_ins.add_argument("capture")
+  p_ins.add_argument("--eid", type=int, required=True)
+  p_ins.add_argument("--disasm", action="store_true")
+
+  p_px = sub.add_parser("pixel-history")
+  p_px.add_argument("capture")
+  p_px.add_argument("--x", type=int, required=True)
+  p_px.add_argument("--y", type=int, required=True)
+  p_px.add_argument("--eid", type=int, default=None)
+  p_px.add_argument("--texture", default=None)
+
+  p_dump = sub.add_parser("dump")
+  p_dump.add_argument("capture")
+  p_dump.add_argument("--out-dir", required=True)
+  p_dump.add_argument("--eids", default=None)
+  p_dump.add_argument("--all-passes", action="store_true")
+
+  args = parser.parse_args()
+  if args.command == "check":
+    data = check_environment()
+  elif args.command == "capture":
+    workdir = args.workdir or str(Path(args.exe).resolve().parent)
+    env_map: dict[str, str] = {}
+    for item in args.env:
+      k, v = item.split("=", 1)
+      env_map[k] = v
+    data = capture_frames(
+        args.exe,
+        workdir,
+        args.args,
+        args.output_prefix,
+        count=args.count,
+        skip_frames=args.skip_frames,
+        timeout_sec=args.timeout,
+        env_overrides=env_map,
+        use_swiftshader=not args.no_swiftshader,
+    )
+  elif args.command == "overview":
+    data = overview(args.capture)
+  elif args.command == "inspect":
+    data = inspect_event(args.capture, args.eid, include_disasm=args.disasm)
+  elif args.command == "pixel-history":
+    data = pixel_history(
+        args.capture, args.x, args.y, eid=args.eid, texture_id=args.texture
+    )
+  elif args.command == "dump":
+    eids = (
+        [int(x.strip()) for x in args.eids.split(",") if x.strip()]
+        if args.eids
+        else None
+    )
+    data = dump_attachments(
+        args.capture, args.out_dir, eids=eids, all_passes=args.all_passes
+    )
+  else:
+    return 1
+
+  out_path = Path(args.result_file)
+  out_path.parent.mkdir(parents=True, exist_ok=True)
+  out_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+  return 0
+
+
+if __name__ == "__main__":
+  raise SystemExit(_cli_main())
