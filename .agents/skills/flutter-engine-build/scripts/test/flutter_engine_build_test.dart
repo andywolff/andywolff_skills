@@ -337,6 +337,69 @@ entries = {
         'PostToolUse ignores read-only run_command',
       );
 
+      // 7b. PostToolUse ignores read-only commands with 2>&1 or 2>/dev/null
+      //     and ignores read-only file inspection tools like read_file.
+      await runHook('post', <String, dynamic>{
+        'conversationId': 'sess-other',
+        'workspacePaths': <String>[tmp.path],
+        'toolCall': <String, dynamic>{
+          'name': 'run_command',
+          'args': <String, dynamic>{
+            'CommandLine': 'ls -la ${wt2.path}/engine/src/out 2>&1 || true',
+          },
+        },
+      });
+      _expect(
+        readJsonMap('${wt2.path}/.git/agent_session.json') == null,
+        'PostToolUse ignores read-only ls with 2>&1',
+      );
+
+      await runHook('post', <String, dynamic>{
+        'conversationId': 'sess-other',
+        'workspacePaths': <String>[tmp.path],
+        'toolCall': <String, dynamic>{
+          'name': 'run_command',
+          'args': <String, dynamic>{
+            'CommandLine': 'ls -la ${wt2.path}/engine/src/out 2>/dev/null',
+          },
+        },
+      });
+      _expect(
+        readJsonMap('${wt2.path}/.git/agent_session.json') == null,
+        'PostToolUse ignores read-only ls with 2>/dev/null',
+      );
+
+      await runHook('post', <String, dynamic>{
+        'conversationId': 'sess-other',
+        'workspacePaths': <String>[tmp.path],
+        'toolCall': <String, dynamic>{
+          'name': 'read_file',
+          'args': <String, dynamic>{'Path': '${wt2.path}/.gclient'},
+        },
+      });
+      _expect(
+        readJsonMap('${wt2.path}/.git/agent_session.json') == null,
+        'PostToolUse ignores read_file tool',
+      );
+
+      // Verify genuine file-write redirection still claims a lease.
+      await runHook('post', <String, dynamic>{
+        'conversationId': 'sess-other',
+        'workspacePaths': <String>[tmp.path],
+        'toolCall': <String, dynamic>{
+          'name': 'run_command',
+          'args': <String, dynamic>{
+            'CommandLine': 'echo hi > ${wt2.path}/note.txt',
+          },
+        },
+      });
+      _expect(
+        readJsonMap('${wt2.path}/.git/agent_session.json')?['sessionId'] ==
+            'sess-other',
+        'PostToolUse still claims lease on file-write redirection',
+      );
+      File('${wt2.path}/.git/agent_session.json').deleteSync();
+
       // 8. PreToolUse scopes `git -C <host> worktree remove <target>` to <target>
       final preRemoveUnleasedViaLeasedHost = await runHook('pre', <String, dynamic>{
         'conversationId': 'sess-other',
