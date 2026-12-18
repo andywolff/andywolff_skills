@@ -2,14 +2,14 @@
 name: debug-impeller-frames
 description: >-
   Captures, inspects, and diffs Flutter Impeller GPU frames using a
-  backend-agnostic Dart CLI and normalized frame model (starting with headless
-  RenderDoc on Linux SwiftShader Vulkan). Use when diagnosing single-frame
-  Impeller rendering bugs (missing clips, depth/stencil failures, wrong blend
-  state, shader uniforms), dumping intermediate render pass textures to PNG, or
-  diffing pass counts, draw calls, and GPU buffer/texture allocations across a
-  PR or across consecutive frames. Don't use for routine C++ unit test runs
-  without frame capture (use validate-engine-pr) or CPU/GPU timing traces (use
-  Perfetto).
+  backend-agnostic Dart CLI and normalized frame model across headless Linux
+  SwiftShader Vulkan and connected Android devices over ADB. Use when diagnosing
+  single-frame Impeller rendering bugs (missing clips, depth/stencil failures,
+  wrong blend state, shader uniforms), dumping intermediate render pass textures
+  to PNG, or diffing pass counts, draw calls, and GPU buffer/texture allocations
+  across a PR or across consecutive frames. Don't use for routine C++ unit test
+  runs without frame capture (use validate-engine-pr) or CPU/GPU timing traces
+  (use Perfetto).
 ---
 
 # Debug Impeller GPU Frames
@@ -30,7 +30,9 @@ When `librenderdoc.so` is present alongside `renderdoc.so`, the RenderDoc bridge
 
 For `impeller_unittests` on headless Linux with SwiftShader Vulkan, compile with `--gn-args="--use-glfw-swiftshader"` so `vk_swiftshader_icd.json` and `vulkan-data/VkLayer_khronos_validation.json` are generated in `engine/src/out/host_debug_unopt` (see `validate-engine-pr` and `flutter-engine-build`).
 
-## 2. Capture Frames Headlessly (Linux)
+## 2. Capture Frames Headlessly (Linux or Android)
+
+### Linux (`impeller_unittests` SwiftShader Vulkan)
 
 Capture one or more frames from an Impeller playground test. Pass `--enable_playground` in `--args`; the CLI skips initial warmup frames (`--skip-frames 1` by default) and terminates the playground cleanly once capture completes.
 
@@ -50,9 +52,22 @@ dart {skill_dir}/scripts/frame_debug.dart capture \
   --count 3 --skip-frames 1
 ```
 
+### Android Device over ADB
+
+Capture a debug-mode Flutter app over ADB and pull the resulting `.rdc` files (see [references/android.md](references/android.md) for manifest pinning, remote replay, and troubleshooting):
+
+```bash
+dart {skill_dir}/scripts/frame_debug.dart capture-android \
+  --serial <adb-serial> \
+  --package com.example.my_app \
+  --api vulkan \
+  --output-dir /tmp/android_caps \
+  --count 1 --skip-frames 1 --delay 4
+```
+
 ## 3. Single-Frame Visual Bug Triage
 
-Pass `--icd engine/src/out/host_debug_unopt/vk_swiftshader_icd.json` when replaying Vulkan captures on headless Linux SwiftShader.
+Pass `--icd engine/src/out/host_debug_unopt/vk_swiftshader_icd.json` when replaying Linux SwiftShader Vulkan captures, or `--android-serial <adb-serial>` when replaying Android captures directly on the attached device GPU.
 
 1. **Pass overview**: Emit the canonical Impeller pass tree, draw counts, and live texture/buffer inventory:
 

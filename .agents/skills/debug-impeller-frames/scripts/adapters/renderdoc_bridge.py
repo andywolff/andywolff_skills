@@ -279,6 +279,69 @@ def capture_frames(
     shutil.rmtree(tmp_layer_dir, ignore_errors=True)
 
 
+def capture_socket(
+    host: str,
+    port: int,
+    *,
+    count: int = 1,
+    skip_frames: int = 1,
+    timeout_sec: float = 30.0,
+) -> dict[str, Any]:
+  """Connects to an already-running RenderDoc target control socket and captures frames."""
+  rd = _import_renderdoc()
+  _ensure_replay_initialised(rd)
+
+  tc = None
+  for _ in range(50):
+    tc = rd.CreateTargetControl(host, port, "impeller-frame-debug", True)
+    if tc is not None and tc.Connected():
+      break
+    time.sleep(0.2)
+
+  if tc is None or not tc.Connected():
+    raise RuntimeError(
+        f"Could not connect to RenderDoc target control at {host}:{port}"
+    )
+
+  try:
+    total_needed = skip_frames + count
+    tc.TriggerCapture(total_needed)
+
+    apis: list[str] = []
+    all_captures: list[dict[str, Any]] = []
+    deadline = time.time() + timeout_sec
+    while time.time() < deadline and tc.Connected():
+      msg = tc.ReceiveMessage(None)
+      if msg.type == rd.TargetControlMessageType.NewCapture:
+        all_captures.append({
+            "frame_number": int(msg.newCapture.frameNumber),
+            "remote_path": str(msg.newCapture.path),
+        })
+        if len(all_captures) >= total_needed:
+          break
+      elif msg.type == rd.TargetControlMessageType.RegisterAPI:
+        apis.append(str(msg.apiUse.name))
+      elif msg.type == rd.TargetControlMessageType.Disconnected:
+        break
+      time.sleep(0.05)
+
+    kept = all_captures[skip_frames : skip_frames + count]
+    if not kept:
+      raise RuntimeError(
+          f"No frames captured from {host}:{port} within {timeout_sec}s "
+          f"(apis={apis}, total_received={len(all_captures)})"
+      )
+
+    return {
+        "backend": "renderdoc",
+        "target": str(tc.GetTarget()),
+        "apis": apis,
+        "captures": kept,
+    }
+  finally:
+    tc.Shutdown()
+
+
 _REPLAY_INITIALISED = False
 
 
@@ -291,16 +354,47 @@ def _ensure_replay_initialised(rd: Any) -> None:
 
 
 class _ReplaySession:
-  """Context manager for opening and closing a RenderDoc replay controller."""
+  """Context manager for opening and closing a local or remote RenderDoc replay."""
 
-  def __init__(self, capture_path: str):
+  def __init__(
+      self,
+      capture_path: str,
+      *,
+      remote_url: str | None = None,
+      remote_path: str | None = None,
+  ):
     self.capture_path = str(Path(capture_path).resolve())
+    self.remote_url = remote_url
+    self.remote_path = remote_path
     self.rd = _import_renderdoc()
     self.cap = None
+    self.remote = None
     self.controller = None
 
   def __enter__(self):
     _ensure_replay_initialised(self.rd)
+    if self.remote_url and self.remote_path:
+      status, self.remote = self.rd.CreateRemoteServerConnection(
+          self.remote_url
+      )
+      if status != self.rd.ResultCode.Succeeded or self.remote is None:
+        raise RuntimeError(
+            f"Failed to connect to RenderDoc remote server at {self.remote_url}: {status}"
+        )
+      status, self.controller = self.remote.OpenCapture(
+          self.rd.RemoteServer.NoPreference,
+          self.remote_path,
+          self.rd.ReplayOptions(),
+          None,
+      )
+      if status != self.rd.ResultCode.Succeeded or self.controller is None:
+        self.remote.ShutdownConnection()
+        self.remote = None
+        raise RuntimeError(
+            f"Failed to open remote capture {self.remote_path} on {self.remote_url}: {status}"
+        )
+      return self.rd, None, self.controller
+
     self.cap = self.rd.OpenCaptureFile()
     status = self.cap.OpenFile(self.capture_path, "", None)
     if status != self.rd.ResultCode.Succeeded:
@@ -321,6 +415,8 @@ class _ReplaySession:
   def __exit__(self, exc_type, exc, tb):
     if self.controller is not None:
       self.controller.Shutdown()
+    if self.remote is not None:
+      self.remote.ShutdownConnection()
     if self.cap is not None:
       self.cap.Shutdown()
 
@@ -473,9 +569,16 @@ def _group_render_passes(
   return passes
 
 
-def overview(capture_path: str) -> dict[str, Any]:
+def overview(
+    capture_path: str,
+    *,
+    remote_url: str | None = None,
+    remote_path: str | None = None,
+) -> dict[str, Any]:
   """Builds the canonical Impeller frame overview JSON from a .rdc capture."""
-  with _ReplaySession(capture_path) as (rd, _, controller):
+  with _ReplaySession(
+      capture_path, remote_url=remote_url, remote_path=remote_path
+  ) as (rd, _, controller):
     sf = controller.GetStructuredFile()
     api_props = controller.GetAPIProperties()
     res_names = _resource_name_map(controller)
@@ -569,10 +672,17 @@ def _serialize_shader_vars(rd: Any, variables: Any) -> list[dict[str, Any]]:
 
 
 def inspect_event(
-    capture_path: str, eid: int, *, include_disasm: bool = False
+    capture_path: str,
+    eid: int,
+    *,
+    include_disasm: bool = False,
+    remote_url: str | None = None,
+    remote_path: str | None = None,
 ) -> dict[str, Any]:
   """Inspects pipeline state, uniforms, and shaders at a specific Event ID."""
-  with _ReplaySession(capture_path) as (rd, _, controller):
+  with _ReplaySession(
+      capture_path, remote_url=remote_url, remote_path=remote_path
+  ) as (rd, _, controller):
     sf = controller.GetStructuredFile()
     res_names = _resource_name_map(controller)
     flat_actions: list[dict[str, Any]] = []
@@ -749,9 +859,13 @@ def pixel_history(
     *,
     eid: int | None = None,
     texture_id: str | None = None,
+    remote_url: str | None = None,
+    remote_path: str | None = None,
 ) -> dict[str, Any]:
   """Traces every draw call affecting pixel (x, y) on a target texture."""
-  with _ReplaySession(capture_path) as (rd, _, controller):
+  with _ReplaySession(
+      capture_path, remote_url=remote_url, remote_path=remote_path
+  ) as (rd, _, controller):
     sf = controller.GetStructuredFile()
     res_names = _resource_name_map(controller)
     flat_actions: list[dict[str, Any]] = []
@@ -822,12 +936,16 @@ def dump_attachments(
     eids: list[int] | None = None,
     all_passes: bool = False,
     all_rts: bool = False,
+    remote_url: str | None = None,
+    remote_path: str | None = None,
 ) -> dict[str, Any]:
   """Exports bound color attachments at target EIDs to PNG files."""
   out_path = Path(output_dir).resolve()
   out_path.mkdir(parents=True, exist_ok=True)
 
-  with _ReplaySession(capture_path) as (rd, _, controller):
+  with _ReplaySession(
+      capture_path, remote_url=remote_url, remote_path=remote_path
+  ) as (rd, _, controller):
     sf = controller.GetStructuredFile()
     res_names = _resource_name_map(controller)
     flat_actions: list[dict[str, Any]] = []
@@ -911,13 +1029,24 @@ def _cli_main() -> int:
   p_cap.add_argument("--no-swiftshader", action="store_true")
   p_cap.add_argument("--env", action="append", default=[])
 
+  p_sock = sub.add_parser("capture-socket")
+  p_sock.add_argument("--host", default="127.0.0.1")
+  p_sock.add_argument("--port", type=int, required=True)
+  p_sock.add_argument("--count", type=int, default=1)
+  p_sock.add_argument("--skip-frames", type=int, default=1)
+  p_sock.add_argument("--timeout", type=float, default=30.0)
+
   p_ov = sub.add_parser("overview")
   p_ov.add_argument("capture")
+  p_ov.add_argument("--remote-url", default=None)
+  p_ov.add_argument("--remote-path", default=None)
 
   p_ins = sub.add_parser("inspect")
   p_ins.add_argument("capture")
   p_ins.add_argument("--eid", type=int, required=True)
   p_ins.add_argument("--disasm", action="store_true")
+  p_ins.add_argument("--remote-url", default=None)
+  p_ins.add_argument("--remote-path", default=None)
 
   p_px = sub.add_parser("pixel-history")
   p_px.add_argument("capture")
@@ -925,12 +1054,17 @@ def _cli_main() -> int:
   p_px.add_argument("--y", type=int, required=True)
   p_px.add_argument("--eid", type=int, default=None)
   p_px.add_argument("--texture", default=None)
+  p_px.add_argument("--remote-url", default=None)
+  p_px.add_argument("--remote-path", default=None)
 
   p_dump = sub.add_parser("dump")
   p_dump.add_argument("capture")
   p_dump.add_argument("--out-dir", required=True)
   p_dump.add_argument("--eids", default=None)
   p_dump.add_argument("--all-passes", action="store_true")
+  p_dump.add_argument("--all-rts", action="store_true")
+  p_dump.add_argument("--remote-url", default=None)
+  p_dump.add_argument("--remote-path", default=None)
 
   args = parser.parse_args()
   if args.command == "check":
@@ -952,13 +1086,37 @@ def _cli_main() -> int:
         env_overrides=env_map,
         use_swiftshader=not args.no_swiftshader,
     )
+  elif args.command == "capture-socket":
+    data = capture_socket(
+        args.host,
+        args.port,
+        count=args.count,
+        skip_frames=args.skip_frames,
+        timeout_sec=args.timeout,
+    )
   elif args.command == "overview":
-    data = overview(args.capture)
+    data = overview(
+        args.capture,
+        remote_url=args.remote_url,
+        remote_path=args.remote_path,
+    )
   elif args.command == "inspect":
-    data = inspect_event(args.capture, args.eid, include_disasm=args.disasm)
+    data = inspect_event(
+        args.capture,
+        args.eid,
+        include_disasm=args.disasm,
+        remote_url=args.remote_url,
+        remote_path=args.remote_path,
+    )
   elif args.command == "pixel-history":
     data = pixel_history(
-        args.capture, args.x, args.y, eid=args.eid, texture_id=args.texture
+        args.capture,
+        args.x,
+        args.y,
+        eid=args.eid,
+        texture_id=args.texture,
+        remote_url=args.remote_url,
+        remote_path=args.remote_path,
     )
   elif args.command == "dump":
     eids = (
@@ -967,7 +1125,13 @@ def _cli_main() -> int:
         else None
     )
     data = dump_attachments(
-        args.capture, args.out_dir, eids=eids, all_passes=args.all_passes
+        args.capture,
+        args.out_dir,
+        eids=eids,
+        all_passes=args.all_passes,
+        all_rts=args.all_rts,
+        remote_url=args.remote_url,
+        remote_path=args.remote_path,
     )
   else:
     return 1

@@ -8,6 +8,8 @@
 import 'dart:convert';
 import 'dart:io';
 
+import 'adapters/android_adb.dart' as android_adb;
+
 void main(List<String> args) async {
   try {
     final exitCodeValue = await _run(args);
@@ -36,13 +38,22 @@ Commands:
   capture --exe <path> [--workdir <dir>] [--args <str>] --output-prefix <path>
           [--count <n>] [--skip-frames <n>] [--timeout <sec>]
           [--no-swiftshader] [--env KEY=VALUE]... [--json-out <file>]
-  overview <capture> [--icd <json>] [--json-out <file>]
-  inspect <capture> --eid <id> [--disasm] [--icd <json>] [--json-out <file>]
+  capture-android --package <pkg> --output-dir <dir> [--serial <adb-serial>]
+                  [--activity <component>] [--api vulkan|gles]
+                  [--count <n>] [--skip-frames <n>] [--delay <sec>]
+                  [--timeout <sec>] [--apk <renderdoc.apk>] [--json-out <file>]
+  overview <capture> [--icd <json>] [--android-serial <serial>]
+           [--remote-path <path>] [--json-out <file>]
+  inspect <capture> --eid <id> [--disasm] [--icd <json>]
+          [--android-serial <serial>] [--remote-path <path>] [--json-out <file>]
   pixel-history <capture> --x <x> --y <y> [--eid <id>] [--texture <id>]
-                [--icd <json>] [--json-out <file>]
-  dump <capture> --out-dir <dir> [--eids <a,b>] [--all-passes]
-       [--icd <json>] [--json-out <file>]
-  diff <baseline> <candidate> [--icd <json>] [--json-out <file>]
+                [--icd <json>] [--android-serial <serial>]
+                [--remote-path <path>] [--json-out <file>]
+  dump <capture> --out-dir <dir> [--eids <a,b>] [--all-passes] [--all-rts]
+       [--icd <json>] [--android-serial <serial>] [--remote-path <path>]
+       [--json-out <file>]
+  diff <baseline> <candidate> [--icd <json>] [--android-serial <serial>]
+       [--json-out <file>]
 ''');
 }
 
@@ -206,10 +217,43 @@ Future<Map<String, dynamic>> _invokeRenderDocBridge(
   }
 }
 
+Future<Map<String, dynamic>> _invokeReplayBridge(
+  List<String> bridgeArgs, {
+  required String capturePath,
+  String? icdPath,
+  String? androidSerial,
+  String? remotePath,
+}) async {
+  if (androidSerial == null || androidSerial.isEmpty) {
+    return _invokeRenderDocBridge(bridgeArgs, icdPath: icdPath);
+  }
+  final serial = await android_adb.resolveSerial(androidSerial);
+  final handle = await android_adb.prepareRemoteReplay(
+    serial: serial,
+    localCapturePath: capturePath,
+    remotePathOverride: remotePath,
+  );
+  try {
+    return await _invokeRenderDocBridge(
+      [
+        ...bridgeArgs,
+        '--remote-url',
+        handle.remoteUrl,
+        '--remote-path',
+        handle.remotePath,
+      ],
+      icdPath: icdPath,
+    );
+  } finally {
+    await handle.close();
+  }
+}
+
 Future<Map<String, dynamic>> _loadOrComputeOverview(
   String path,
   String? explicitBackend, {
   String? icdPath,
+  String? androidSerial,
 }) async {
   if (path.toLowerCase().endsWith('.json')) {
     final file = File(path);
@@ -222,7 +266,12 @@ Future<Map<String, dynamic>> _loadOrComputeOverview(
   if (backend != 'renderdoc') {
     throw _UsageException('Unsupported backend: $backend');
   }
-  return _invokeRenderDocBridge(['overview', path], icdPath: icdPath);
+  return _invokeReplayBridge(
+    ['overview', path],
+    capturePath: path,
+    icdPath: icdPath,
+    androidSerial: androidSerial,
+  );
 }
 
 Map<String, dynamic> diffOverviews(
@@ -489,14 +538,145 @@ Future<int> _run(List<String> rawArgs) async {
       _emitJson(res, parsed.options['json-out']);
       return 0;
 
+    case 'capture-android':
+      final parsed = _parseArgs(
+        cmdArgs,
+        valueOptions: {
+          'serial',
+          'package',
+          'activity',
+          'api',
+          'output-dir',
+          'count',
+          'skip-frames',
+          'delay',
+          'timeout',
+          'apk',
+          'json-out',
+        },
+        flagOptions: {'keep-layers'},
+      );
+      final packageName = parsed.options['package'];
+      final outDir = parsed.options['output-dir'];
+      if (packageName == null || outDir == null) {
+        throw _UsageException(
+          'capture-android requires --package and --output-dir',
+        );
+      }
+      final api = (parsed.options['api'] ?? 'vulkan').toLowerCase();
+      if (api != 'vulkan' && api != 'gles') {
+        throw _UsageException('--api must be vulkan or gles');
+      }
+      final serial = await android_adb.resolveSerial(parsed.options['serial']);
+      final rdPackage = await android_adb.ensureRenderDocInstalled(
+        serial,
+        explicitApkPath: parsed.options['apk'],
+      );
+      final activity = parsed.options['activity'] ??
+          await android_adb.resolveLaunchActivity(serial, packageName);
+      final delaySec = double.tryParse(parsed.options['delay'] ?? '3.0') ?? 3.0;
+      final localPort = await android_adb.findFreeLocalPort();
+
+      await android_adb.configureGpuDebugLayers(
+        serial: serial,
+        packageName: packageName,
+        rdPackage: rdPackage,
+        api: api,
+      );
+      var forwardCreated = false;
+      try {
+        await android_adb.runAdb(serial, ['shell', 'am', 'force-stop', packageName]);
+        await android_adb.runAdb(serial, ['shell', 'am', 'start', '-W', '-n', activity]);
+        if (delaySec > 0) {
+          await Future<void>.delayed(
+            Duration(milliseconds: (delaySec * 1000).round()),
+          );
+        }
+
+        final targetSocket = await android_adb.findTargetControlSocket(serial);
+        await android_adb.runAdb(
+          serial,
+          ['forward', 'tcp:$localPort', 'localabstract:$targetSocket'],
+        );
+        forwardCreated = true;
+
+        final bridgeArgs = <String>[
+          'capture-socket',
+          '--host',
+          '127.0.0.1',
+          '--port',
+          '$localPort',
+          if (parsed.options.containsKey('count')) ...[
+            '--count',
+            parsed.options['count']!,
+          ],
+          if (parsed.options.containsKey('skip-frames')) ...[
+            '--skip-frames',
+            parsed.options['skip-frames']!,
+          ],
+          if (parsed.options.containsKey('timeout')) ...[
+            '--timeout',
+            parsed.options['timeout']!,
+          ],
+        ];
+        final rawRes = await _invokeRenderDocBridge(bridgeArgs);
+
+        final outDirObj = Directory(outDir)..createSync(recursive: true);
+        final capturesOut = <Map<String, dynamic>>[];
+        for (final rawCap in (rawRes['captures'] as List<dynamic>?) ?? const []) {
+          final cap = rawCap as Map<String, dynamic>;
+          final remotePath = cap['remote_path'] as String;
+          final frameNum = cap['frame_number'];
+          final baseName = remotePath.split('/').last;
+          final localPath =
+              '${outDirObj.absolute.path}${Platform.pathSeparator}$baseName';
+          await android_adb.runAdb(serial, ['pull', remotePath, localPath]);
+          capturesOut.add({
+            'frame_number': frameNum,
+            'remote_path': remotePath,
+            'path': localPath,
+          });
+        }
+
+        final res = <String, dynamic>{
+          'backend': 'renderdoc',
+          'platform': 'android',
+          'serial': serial,
+          'package': packageName,
+          'activity': activity,
+          'api': api,
+          'apis': rawRes['apis'],
+          'captures': capturesOut,
+        };
+        _emitJson(res, parsed.options['json-out']);
+        return 0;
+      } finally {
+        if (forwardCreated) {
+          await android_adb.runAdb(
+            serial,
+            ['forward', '--remove', 'tcp:$localPort'],
+            allowFailure: true,
+          );
+        }
+        if (!parsed.flags.contains('keep-layers')) {
+          await android_adb.clearGpuDebugLayers(serial);
+        }
+      }
+
     case 'overview':
-      final parsed = _parseArgs(cmdArgs, valueOptions: {'icd', 'json-out'});
+      final parsed = _parseArgs(
+        cmdArgs,
+        valueOptions: {'icd', 'android-serial', 'remote-path', 'json-out'},
+      );
       if (parsed.positionals.length != 1) {
         throw _UsageException('overview requires <capture>');
       }
-      final res = await _invokeRenderDocBridge(
+      final res = await _invokeReplayBridge(
         ['overview', parsed.positionals[0]],
+        capturePath: parsed.positionals[0],
         icdPath: parsed.options['icd'],
+        androidSerial: parsed.options['android-serial'],
+        remotePath: parsed.options['remote-path'],
       );
       _emitJson(res, parsed.options['json-out']);
       return 0;
@@ -504,7 +684,13 @@ Future<int> _run(List<String> rawArgs) async {
     case 'inspect':
       final parsed = _parseArgs(
         cmdArgs,
-        valueOptions: {'eid', 'icd', 'json-out'},
+        valueOptions: {
+          'eid',
+          'icd',
+          'android-serial',
+          'remote-path',
+          'json-out',
+        },
         flagOptions: {'disasm'},
       );
       if (parsed.positionals.length != 1 || !parsed.options.containsKey('eid')) {
@@ -519,9 +705,12 @@ Future<int> _run(List<String> rawArgs) async {
       if (parsed.flags.contains('disasm')) {
         bridgeArgs.add('--disasm');
       }
-      final res = await _invokeRenderDocBridge(
+      final res = await _invokeReplayBridge(
         bridgeArgs,
+        capturePath: parsed.positionals[0],
         icdPath: parsed.options['icd'],
+        androidSerial: parsed.options['android-serial'],
+        remotePath: parsed.options['remote-path'],
       );
       _emitJson(res, parsed.options['json-out']);
       return 0;
@@ -529,7 +718,16 @@ Future<int> _run(List<String> rawArgs) async {
     case 'pixel-history':
       final parsed = _parseArgs(
         cmdArgs,
-        valueOptions: {'x', 'y', 'eid', 'texture', 'icd', 'json-out'},
+        valueOptions: {
+          'x',
+          'y',
+          'eid',
+          'texture',
+          'icd',
+          'android-serial',
+          'remote-path',
+          'json-out',
+        },
       );
       if (parsed.positionals.length != 1 ||
           !parsed.options.containsKey('x') ||
@@ -552,9 +750,12 @@ Future<int> _run(List<String> rawArgs) async {
       if (parsed.options.containsKey('texture')) {
         bridgeArgs.addAll(['--texture', parsed.options['texture']!]);
       }
-      final res = await _invokeRenderDocBridge(
+      final res = await _invokeReplayBridge(
         bridgeArgs,
+        capturePath: parsed.positionals[0],
         icdPath: parsed.options['icd'],
+        androidSerial: parsed.options['android-serial'],
+        remotePath: parsed.options['remote-path'],
       );
       _emitJson(res, parsed.options['json-out']);
       return 0;
@@ -562,8 +763,15 @@ Future<int> _run(List<String> rawArgs) async {
     case 'dump':
       final parsed = _parseArgs(
         cmdArgs,
-        valueOptions: {'out-dir', 'eids', 'icd', 'json-out'},
-        flagOptions: {'all-passes'},
+        valueOptions: {
+          'out-dir',
+          'eids',
+          'icd',
+          'android-serial',
+          'remote-path',
+          'json-out',
+        },
+        flagOptions: {'all-passes', 'all-rts'},
       );
       if (parsed.positionals.length != 1 ||
           !parsed.options.containsKey('out-dir')) {
@@ -581,15 +789,24 @@ Future<int> _run(List<String> rawArgs) async {
       if (parsed.flags.contains('all-passes')) {
         bridgeArgs.add('--all-passes');
       }
-      final res = await _invokeRenderDocBridge(
+      if (parsed.flags.contains('all-rts')) {
+        bridgeArgs.add('--all-rts');
+      }
+      final res = await _invokeReplayBridge(
         bridgeArgs,
+        capturePath: parsed.positionals[0],
         icdPath: parsed.options['icd'],
+        androidSerial: parsed.options['android-serial'],
+        remotePath: parsed.options['remote-path'],
       );
       _emitJson(res, parsed.options['json-out']);
       return 0;
 
     case 'diff':
-      final parsed = _parseArgs(cmdArgs, valueOptions: {'icd', 'json-out'});
+      final parsed = _parseArgs(
+        cmdArgs,
+        valueOptions: {'icd', 'android-serial', 'json-out'},
+      );
       if (parsed.positionals.length != 2) {
         throw _UsageException('diff requires <baseline> and <candidate>');
       }
@@ -597,11 +814,13 @@ Future<int> _run(List<String> rawArgs) async {
         parsed.positionals[0],
         explicitBackend,
         icdPath: parsed.options['icd'],
+        androidSerial: parsed.options['android-serial'],
       );
       final candOv = await _loadOrComputeOverview(
         parsed.positionals[1],
         explicitBackend,
         icdPath: parsed.options['icd'],
+        androidSerial: parsed.options['android-serial'],
       );
       final diff = diffOverviews(baseOv, candOv);
       _emitJson(diff, parsed.options['json-out']);
