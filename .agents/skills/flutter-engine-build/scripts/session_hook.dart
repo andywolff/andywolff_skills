@@ -175,17 +175,42 @@ LeaseInfo? _foreignActiveLease(
   return null;
 }
 
+const _readOnlyTools = <String>{
+  'read_file',
+  'view_file',
+  'view_file_outline',
+  'view_code_item',
+  'list_dir',
+  'find_by_name',
+  'grep_search',
+  'read_resource',
+  'list_resources',
+  'Read',
+  'Glob',
+  'Grep',
+  'LS',
+};
+
 bool _isReadOnlyCommand(String cmd) {
   final trimmed = cmd.trim();
   if (trimmed.isEmpty) return true;
+  // Strip harmless stream/null redirections (e.g. `2>&1`, `2>/dev/null`)
+  // before checking for file-write redirections (`>` / `>>`).
+  final sanitized = trimmed
+      .replaceAll(RegExp(r'(?:^|\s)[12]?>&\s*[12](?=\s|$|[;&|)])'), ' ')
+      .replaceAll(
+        RegExp(r'(?:^|\s)(?:[12]?|&)>>?\s*/dev/null(?=\s|$|[;&|)])'),
+        ' ',
+      )
+      .trim();
   if (RegExp(
     r'(--release|--dehydrate|--force|--clean-|--include-active|\b(rm|mv|cp|mkdir|touch|ninja|et|gclient|gn)\b|>>?|\bgit\b[^;&|]*\b(worktree\s+(add|remove)|checkout|commit|reset|apply|rebase|merge|cherry-pick|stash|clean|pull|push)\b)',
-  ).hasMatch(trimmed)) {
+  ).hasMatch(sanitized)) {
     return false;
   }
   return RegExp(
     r'(engine_build\.dart[^\n]*--status|audit_disk\.dart|check_worktrees\.dart|get_active_sessions\.dart|^(ls|du|df|cat|head|tail|stat|wc|file|pwd|echo)\b|\bgit\b[^;&|]*\b(status|log|branch|worktree\s+list|diff|show|rev-parse)\b)',
-  ).hasMatch(trimmed);
+  ).hasMatch(sanitized);
 }
 
 List<Directory> _findCandidateWorktrees(Map<String, dynamic> payload) {
@@ -254,6 +279,9 @@ Map<String, dynamic> _handlePostToolUse(
   String sessionId,
 ) {
   final toolName = _extractToolName(payload);
+  if (toolName != null && _readOnlyTools.contains(toolName)) {
+    return const <String, dynamic>{};
+  }
   final cmd = _extractCommandLine(payload);
   if (toolName == 'run_command' && cmd != null && _isReadOnlyCommand(cmd)) {
     return const <String, dynamic>{};
