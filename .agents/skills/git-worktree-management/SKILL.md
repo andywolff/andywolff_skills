@@ -17,10 +17,12 @@ In the script commands below, `{skill_dir}` refers to the directory containing t
 
 ## 1. Automated Worktree Analysis
 
-Run the bundled Dart scripts to inspect all sibling worktrees for branch names, direct or squash-merge status, dirty files, PR status (including `[return later]` comments on closed PRs), and active agent sessions:
+Run the bundled Dart scripts to inspect all sibling worktrees for branch names, direct or squash-merge status, dirty files, PR status (including `[return later]` comments on closed PRs), `engine/src/out` disk usage, and active agent sessions:
 
 ```bash
 dart {skill_dir}/scripts/check_worktrees.dart
+# Or from a parent springboard directory:
+dart {skill_dir}/scripts/check_worktrees.dart --repo {primary_repo}
 
 # List active agent sessions across all workspaces (human-readable or JSON):
 dart {skill_dir}/scripts/get_active_sessions.dart

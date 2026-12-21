@@ -14,6 +14,7 @@ class WorktreeReport {
   final String mergeStatus;
   final String cleanStatus;
   final String prStatus;
+  final String engineOutSize;
   final String activeStatus;
 
   const WorktreeReport({
@@ -22,6 +23,7 @@ class WorktreeReport {
     required this.mergeStatus,
     required this.cleanStatus,
     required this.prStatus,
+    required this.engineOutSize,
     required this.activeStatus,
   });
 
@@ -31,6 +33,7 @@ class WorktreeReport {
     mergeStatus,
     cleanStatus,
     prStatus,
+    engineOutSize,
     activeStatus,
   ];
 }
@@ -41,11 +44,21 @@ const _tableColumns = [
   (title: 'Merge Status', width: 18),
   (title: 'Clean Status', width: 12),
   (title: 'PR Status', width: 32),
+  (title: 'Engine Out', width: 12),
   (title: 'Active Session', width: 25),
 ];
 
-Future<void> main() async {
-  final repoRootResult = await Process.run('git', ['rev-parse', '--show-toplevel']);
+Future<void> main(List<String> args) async {
+  final repoIdx = args.indexOf('--repo');
+  final targetRepo = repoIdx != -1 && repoIdx + 1 < args.length
+      ? args[repoIdx + 1]
+      : null;
+
+  final repoRootResult = await Process.run('git', [
+    if (targetRepo != null) ...['-C', targetRepo],
+    'rev-parse',
+    '--show-toplevel',
+  ]);
   if (repoRootResult.exitCode != 0) {
     stderr.write('Error: Not in a git repository.\n');
     exit(1);
@@ -57,7 +70,12 @@ Future<void> main() async {
 
   final activeSessions = await getActiveJetskiSessions();
 
-  final worktreeResult = await Process.run('git', ['worktree', 'list']);
+  final worktreeResult = await Process.run('git', [
+    '-C',
+    repoRoot,
+    'worktree',
+    'list',
+  ]);
   if (worktreeResult.exitCode != 0) {
     stderr.write('Error listing worktrees: ${worktreeResult.stderr}\n');
     exit(1);
@@ -92,6 +110,7 @@ Future<WorktreeReport> evaluateWorktree(
       mergeStatus: 'N/A',
       cleanStatus: 'N/A',
       prStatus: 'N/A',
+      engineOutSize: 'N/A',
       activeStatus: '-',
     );
   }
@@ -99,12 +118,15 @@ Future<WorktreeReport> evaluateWorktree(
   final branch = await getBranchName(path);
   final isDetached = branch == '(detached)';
   final cleanStatus = await getCleanStatus(path);
+  final engineOutSize = await getEngineOutSize(path);
   final prInfo = isDetached ? null : await getPRInfo(branch, repoRoot);
   final mergeStatus = await getMergeStatus(
     path,
     branch,
     upstreamBranch,
-    prInfo: prInfo != null ? (state: prInfo.state, number: prInfo.number) : null,
+    prInfo: prInfo != null
+        ? (state: prInfo.state, number: prInfo.number)
+        : null,
   );
 
   return WorktreeReport(
@@ -113,8 +135,37 @@ Future<WorktreeReport> evaluateWorktree(
     mergeStatus: mergeStatus,
     cleanStatus: cleanStatus,
     prStatus: formatPrStatus(prInfo, isDetached: isDetached),
+    engineOutSize: engineOutSize,
     activeStatus: formatActiveStatus(activeSessions[path] ?? const []),
   );
+}
+
+/// Measures the human-readable disk usage of `engine/src/out` if populated.
+Future<String> getEngineOutSize(String path) async {
+  final outDir = Directory('$path/engine/src/out');
+  if (!outDir.existsSync()) {
+    return '0B';
+  }
+  try {
+    if (outDir.listSync(followLinks: false).isEmpty) {
+      return '0B';
+    }
+    for (final duBin in ['du', '/usr/bin/du']) {
+      try {
+        final result = await Process.run(duBin, ['-sh', outDir.path]);
+        if (result.exitCode == 0) {
+          final output = (result.stdout as String).trim();
+          if (output.isNotEmpty) {
+            return output.split(RegExp(r'\s+')).first;
+          }
+        }
+        break;
+      } on ProcessException {
+        continue;
+      }
+    }
+  } catch (_) {}
+  return '0B';
 }
 
 /// Formats the PR status label, adding a return-intent indicator for closed PRs.
@@ -146,7 +197,12 @@ String formatActiveStatus(List<SessionInfo> sessions) {
 
 /// Detects the upstream main or master branch name from git references.
 Future<String> detectUpstreamBranch(String repoRoot) async {
-  for (final branch in ['upstream/master', 'upstream/main', 'origin/master', 'origin/main']) {
+  for (final branch in [
+    'upstream/master',
+    'upstream/main',
+    'origin/master',
+    'origin/main',
+  ]) {
     final check = await Process.run('git', [
       'rev-parse',
       '--verify',
@@ -161,17 +217,35 @@ Future<String> detectUpstreamBranch(String repoRoot) async {
 
 /// Resolves the checked-out branch name for a given worktree path.
 Future<String> getBranchName(String path) async {
-  final result = await Process.run('git', ['-C', path, 'rev-parse', '--abbrev-ref', 'HEAD']);
+  final result = await Process.run('git', [
+    '-C',
+    path,
+    'rev-parse',
+    '--abbrev-ref',
+    'HEAD',
+  ]);
   final branch = (result.stdout as String).trim();
   return (branch == 'HEAD' || branch.isEmpty) ? '(detached)' : branch;
 }
 
 /// Counts modified/untracked files in the worktree to determine dirty status.
 Future<String> getCleanStatus(String path) async {
-  final stagedCount = await countGitOutputLines(['diff', '--cached', '--name-only'], path);
-  final unstagedCount = await countGitOutputLines(['diff', '--name-only'], path);
+  final stagedCount = await countGitOutputLines([
+    'diff',
+    '--cached',
+    '--name-only',
+  ], path);
+  final unstagedCount = await countGitOutputLines([
+    'diff',
+    '--name-only',
+  ], path);
 
-  final statusResult = await Process.run('git', ['-C', path, 'status', '--short']);
+  final statusResult = await Process.run('git', [
+    '-C',
+    path,
+    'status',
+    '--short',
+  ]);
   int untrackedCount = 0;
   for (final line in (statusResult.stdout as String).split('\n')) {
     if (line.trim().startsWith('??')) {
@@ -234,7 +308,8 @@ Future<String> getMergeStatus(
       '1',
       '--oneline',
     ]);
-    if (prLogCheck.exitCode == 0 && (prLogCheck.stdout as String).trim().isNotEmpty) {
+    if (prLogCheck.exitCode == 0 &&
+        (prLogCheck.stdout as String).trim().isNotEmpty) {
       return 'Merged (PR #${prInfo.number})';
     }
   }
@@ -266,7 +341,8 @@ Future<String> getMergeStatus(
     '--',
     ...diffFiles,
   ]);
-  if (diffCompare.exitCode == 0 && (diffCompare.stdout as String).trim().isEmpty) {
+  if (diffCompare.exitCode == 0 &&
+      (diffCompare.stdout as String).trim().isEmpty) {
     return 'Merged (squashed)';
   }
 
@@ -294,7 +370,8 @@ Future<({String state, int number, bool returnIntent})?> getPRInfo(
       return null;
     }
 
-    final List<dynamic> prs = jsonDecode(result.stdout as String) as List<dynamic>;
+    final List<dynamic> prs =
+        jsonDecode(result.stdout as String) as List<dynamic>;
     if (prs.isEmpty) {
       return null;
     }
@@ -329,7 +406,8 @@ Future<bool> checkClosedPRReturnIntent(int prNumber, String repoRoot) async {
       return false;
     }
 
-    final Map<String, dynamic> data = jsonDecode(result.stdout as String) as Map<String, dynamic>;
+    final Map<String, dynamic> data =
+        jsonDecode(result.stdout as String) as Map<String, dynamic>;
     final List<dynamic> comments = data['comments'] as List<dynamic>? ?? [];
 
     for (final comment in comments) {
@@ -347,7 +425,9 @@ Future<bool> checkClosedPRReturnIntent(int prNumber, String repoRoot) async {
 
 /// Prints a collection of worktree reports in a standardized formatted table.
 void printTable(List<WorktreeReport> reports) {
-  final header = _tableColumns.map((c) => c.title.padRight(c.width)).join(' | ');
+  final header = _tableColumns
+      .map((c) => c.title.padRight(c.width))
+      .join(' | ');
   final divider = _tableColumns.map((c) => '-' * c.width).join(' | ');
 
   print(header);
@@ -356,7 +436,8 @@ void printTable(List<WorktreeReport> reports) {
   for (final report in reports) {
     final values = report.toRowValues();
     final row = [
-      for (int i = 0; i < _tableColumns.length; i++) values[i].padRight(_tableColumns[i].width),
+      for (int i = 0; i < _tableColumns.length; i++)
+        values[i].padRight(_tableColumns[i].width),
     ].join(' | ');
     print(row);
   }
