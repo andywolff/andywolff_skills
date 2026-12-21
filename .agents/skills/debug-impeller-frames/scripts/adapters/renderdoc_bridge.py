@@ -353,8 +353,138 @@ def _ensure_replay_initialised(rd: Any) -> None:
     atexit.register(rd.ShutdownReplay)
 
 
+class _WarmSession:
+  """Holds a live RenderDoc replay controller open across multiple queries."""
+
+  def __init__(
+      self,
+      session_id: str,
+      capture_path: str,
+      rd: Any,
+      cap: Any,
+      remote: Any,
+      controller: Any,
+      remote_url: str | None = None,
+      remote_path: str | None = None,
+  ):
+    self.session_id = session_id
+    self.capture_path = capture_path
+    self.rd = rd
+    self.cap = cap
+    self.remote = remote
+    self.controller = controller
+    self.remote_url = remote_url
+    self.remote_path = remote_path
+    self.overview_cache: dict[str, Any] | None = None
+
+  def close(self) -> None:
+    if self.controller is not None:
+      self.controller.Shutdown()
+      self.controller = None
+    if self.remote is not None:
+      self.remote.ShutdownConnection()
+      self.remote = None
+    if self.cap is not None:
+      self.cap.Shutdown()
+      self.cap = None
+
+
+_WARM_SESSIONS: dict[str, _WarmSession] = {}
+_NEXT_SESSION_NUM = 1
+
+
+def _open_controller(
+    capture_path: str,
+    *,
+    remote_url: str | None = None,
+    remote_path: str | None = None,
+) -> tuple[Any, Any, Any, Any]:
+  rd = _import_renderdoc()
+  _ensure_replay_initialised(rd)
+  if remote_url and remote_path:
+    status, remote = rd.CreateRemoteServerConnection(remote_url)
+    if status != rd.ResultCode.Succeeded or remote is None:
+      raise RuntimeError(
+          f"Failed to connect to RenderDoc remote server at {remote_url}: {status}"
+      )
+    status, controller = remote.OpenCapture(
+        rd.RemoteServer.NoPreference,
+        remote_path,
+        rd.ReplayOptions(),
+        None,
+    )
+    if status != rd.ResultCode.Succeeded or controller is None:
+      remote.ShutdownConnection()
+      raise RuntimeError(
+          f"Failed to open remote capture {remote_path} on {remote_url}: {status}"
+      )
+    return rd, None, remote, controller
+
+  cap = rd.OpenCaptureFile()
+  status = cap.OpenFile(capture_path, "", None)
+  if status != rd.ResultCode.Succeeded:
+    cap.Shutdown()
+    raise RuntimeError(f"Failed to open capture {capture_path}: {status}")
+  status, controller = cap.OpenCapture(rd.ReplayOptions(), None)
+  if status != rd.ResultCode.Succeeded:
+    cap.Shutdown()
+    raise RuntimeError(f"Failed to open replay for {capture_path}: {status}")
+  return rd, cap, None, controller
+
+
+def open_session(
+    capture_path: str,
+    *,
+    remote_url: str | None = None,
+    remote_path: str | None = None,
+) -> dict[str, Any]:
+  global _NEXT_SESSION_NUM  # pylint: disable=global-statement
+  resolved = str(Path(capture_path).resolve())
+  rd, cap, remote, controller = _open_controller(
+      resolved, remote_url=remote_url, remote_path=remote_path
+  )
+  sid = f"s{_NEXT_SESSION_NUM}"
+  _NEXT_SESSION_NUM += 1
+  warm = _WarmSession(
+      sid, resolved, rd, cap, remote, controller, remote_url, remote_path
+  )
+  _WARM_SESSIONS[sid] = warm
+  ov = overview(resolved, session_id=sid)
+  warm.overview_cache = ov
+  return {
+      "session_id": sid,
+      "capture_path": resolved,
+      "graphics_api": ov["graphics_api"],
+      "remote_url": remote_url,
+      "remote_path": remote_path,
+      "summary": ov["summary"],
+  }
+
+
+def close_session(session_id: str) -> dict[str, Any]:
+  warm = _WARM_SESSIONS.pop(session_id, None)
+  if warm is None:
+    raise RuntimeError(f"Unknown session_id: {session_id}")
+  warm.close()
+  return {"closed": session_id}
+
+
+def list_sessions() -> dict[str, Any]:
+  return {
+      "sessions": [
+          {
+              "session_id": s.session_id,
+              "capture_path": s.capture_path,
+              "remote_url": s.remote_url,
+              "remote_path": s.remote_path,
+          }
+          for s in _WARM_SESSIONS.values()
+      ]
+  }
+
+
 class _ReplaySession:
-  """Context manager for opening and closing a local or remote RenderDoc replay."""
+  """Context manager for opening and closing a local, remote, or warm replay."""
 
   def __init__(
       self,
@@ -362,57 +492,34 @@ class _ReplaySession:
       *,
       remote_url: str | None = None,
       remote_path: str | None = None,
+      session_id: str | None = None,
   ):
     self.capture_path = str(Path(capture_path).resolve())
     self.remote_url = remote_url
     self.remote_path = remote_path
-    self.rd = _import_renderdoc()
+    self.session_id = session_id
+    self.rd = None
     self.cap = None
     self.remote = None
     self.controller = None
 
   def __enter__(self):
-    _ensure_replay_initialised(self.rd)
-    if self.remote_url and self.remote_path:
-      status, self.remote = self.rd.CreateRemoteServerConnection(
-          self.remote_url
-      )
-      if status != self.rd.ResultCode.Succeeded or self.remote is None:
-        raise RuntimeError(
-            f"Failed to connect to RenderDoc remote server at {self.remote_url}: {status}"
-        )
-      status, self.controller = self.remote.OpenCapture(
-          self.rd.RemoteServer.NoPreference,
-          self.remote_path,
-          self.rd.ReplayOptions(),
-          None,
-      )
-      if status != self.rd.ResultCode.Succeeded or self.controller is None:
-        self.remote.ShutdownConnection()
-        self.remote = None
-        raise RuntimeError(
-            f"Failed to open remote capture {self.remote_path} on {self.remote_url}: {status}"
-        )
-      return self.rd, None, self.controller
+    if self.session_id is not None:
+      warm = _WARM_SESSIONS.get(self.session_id)
+      if warm is None:
+        raise RuntimeError(f"Unknown session_id: {self.session_id}")
+      return warm.rd, warm.cap, warm.controller
 
-    self.cap = self.rd.OpenCaptureFile()
-    status = self.cap.OpenFile(self.capture_path, "", None)
-    if status != self.rd.ResultCode.Succeeded:
-      self.cap.Shutdown()
-      raise RuntimeError(
-          f"Failed to open capture {self.capture_path}: {status}"
-      )
-    status, self.controller = self.cap.OpenCapture(
-        self.rd.ReplayOptions(), None
+    self.rd, self.cap, self.remote, self.controller = _open_controller(
+        self.capture_path,
+        remote_url=self.remote_url,
+        remote_path=self.remote_path,
     )
-    if status != self.rd.ResultCode.Succeeded:
-      self.cap.Shutdown()
-      raise RuntimeError(
-          f"Failed to open replay for {self.capture_path}: {status}"
-      )
     return self.rd, self.cap, self.controller
 
   def __exit__(self, exc_type, exc, tb):
+    if self.session_id is not None:
+      return
     if self.controller is not None:
       self.controller.Shutdown()
     if self.remote is not None:
@@ -574,10 +681,18 @@ def overview(
     *,
     remote_url: str | None = None,
     remote_path: str | None = None,
+    session_id: str | None = None,
 ) -> dict[str, Any]:
   """Builds the canonical Impeller frame overview JSON from a .rdc capture."""
+  if session_id is not None:
+    warm = _WARM_SESSIONS.get(session_id)
+    if warm is not None and warm.overview_cache is not None:
+      return warm.overview_cache
   with _ReplaySession(
-      capture_path, remote_url=remote_url, remote_path=remote_path
+      capture_path,
+      remote_url=remote_url,
+      remote_path=remote_path,
+      session_id=session_id,
   ) as (rd, _, controller):
     sf = controller.GetStructuredFile()
     api_props = controller.GetAPIProperties()
@@ -678,10 +793,14 @@ def inspect_event(
     include_disasm: bool = False,
     remote_url: str | None = None,
     remote_path: str | None = None,
+    session_id: str | None = None,
 ) -> dict[str, Any]:
   """Inspects pipeline state, uniforms, and shaders at a specific Event ID."""
   with _ReplaySession(
-      capture_path, remote_url=remote_url, remote_path=remote_path
+      capture_path,
+      remote_url=remote_url,
+      remote_path=remote_path,
+      session_id=session_id,
   ) as (rd, _, controller):
     sf = controller.GetStructuredFile()
     res_names = _resource_name_map(controller)
@@ -861,10 +980,14 @@ def pixel_history(
     texture_id: str | None = None,
     remote_url: str | None = None,
     remote_path: str | None = None,
+    session_id: str | None = None,
 ) -> dict[str, Any]:
   """Traces every draw call affecting pixel (x, y) on a target texture."""
   with _ReplaySession(
-      capture_path, remote_url=remote_url, remote_path=remote_path
+      capture_path,
+      remote_url=remote_url,
+      remote_path=remote_path,
+      session_id=session_id,
   ) as (rd, _, controller):
     sf = controller.GetStructuredFile()
     res_names = _resource_name_map(controller)
@@ -938,13 +1061,17 @@ def dump_attachments(
     all_rts: bool = False,
     remote_url: str | None = None,
     remote_path: str | None = None,
+    session_id: str | None = None,
 ) -> dict[str, Any]:
   """Exports bound color attachments at target EIDs to PNG files."""
   out_path = Path(output_dir).resolve()
   out_path.mkdir(parents=True, exist_ok=True)
 
   with _ReplaySession(
-      capture_path, remote_url=remote_url, remote_path=remote_path
+      capture_path,
+      remote_url=remote_url,
+      remote_path=remote_path,
+      session_id=session_id,
   ) as (rd, _, controller):
     sf = controller.GetStructuredFile()
     res_names = _resource_name_map(controller)
@@ -1008,9 +1135,115 @@ def dump_attachments(
     }
 
 
+def _run_daemon() -> int:
+  """Runs a stateful newline-delimited JSON RPC loop over stdin/stdout."""
+  import sys
+
+  proto_out = os.fdopen(os.dup(sys.stdout.fileno()), "w", encoding="utf-8")
+  sys.stdout = sys.stderr
+
+  def _send(obj: dict[str, Any]) -> None:
+    proto_out.write(json.dumps(obj) + "\n")
+    proto_out.flush()
+
+  try:
+    for line in sys.stdin:
+      line = line.strip()
+      if not line:
+        continue
+      req_id = None
+      try:
+        req = json.loads(line)
+        req_id = req.get("id")
+        op = req.get("op")
+        params = req.get("params") or {}
+
+        if op == "ping":
+          result: Any = {"ok": True}
+        elif op == "check":
+          result = check_environment()
+        elif op == "open":
+          result = open_session(
+              params["capture_path"],
+              remote_url=params.get("remote_url"),
+              remote_path=params.get("remote_path"),
+          )
+        elif op == "close":
+          result = close_session(params["session_id"])
+        elif op == "list":
+          result = list_sessions()
+        elif op == "overview":
+          sid = params["session_id"]
+          warm = _WARM_SESSIONS.get(sid)
+          if warm is None:
+            raise RuntimeError(f"Unknown session_id: {sid}")
+          result = overview(warm.capture_path, session_id=sid)
+        elif op == "inspect":
+          sid = params["session_id"]
+          warm = _WARM_SESSIONS.get(sid)
+          if warm is None:
+            raise RuntimeError(f"Unknown session_id: {sid}")
+          result = inspect_event(
+              warm.capture_path,
+              int(params["eid"]),
+              include_disasm=bool(params.get("include_disasm", False)),
+              session_id=sid,
+          )
+        elif op == "pixel_history":
+          sid = params["session_id"]
+          warm = _WARM_SESSIONS.get(sid)
+          if warm is None:
+            raise RuntimeError(f"Unknown session_id: {sid}")
+          result = pixel_history(
+              warm.capture_path,
+              int(params["x"]),
+              int(params["y"]),
+              eid=int(params["eid"]) if params.get("eid") is not None else None,
+              texture_id=params.get("texture_id"),
+              session_id=sid,
+          )
+        elif op == "dump":
+          sid = params["session_id"]
+          warm = _WARM_SESSIONS.get(sid)
+          if warm is None:
+            raise RuntimeError(f"Unknown session_id: {sid}")
+          raw_eids = params.get("eids")
+          eids = [int(e) for e in raw_eids] if raw_eids else None
+          result = dump_attachments(
+              warm.capture_path,
+              params["output_dir"],
+              eids=eids,
+              all_passes=bool(params.get("all_passes", False)),
+              all_rts=bool(params.get("all_rts", False)),
+              session_id=sid,
+          )
+        elif op == "shutdown":
+          for sid in list(_WARM_SESSIONS.keys()):
+            _WARM_SESSIONS.pop(sid).close()
+          _send({"id": req_id, "ok": True, "result": {"shutdown": True}})
+          break
+        else:
+          raise RuntimeError(f"Unknown daemon op: {op}")
+
+        _send({"id": req_id, "ok": True, "result": result})
+      except Exception as exc:  # pylint: disable=broad-except
+        _send({"id": req_id, "ok": False, "error": str(exc)})
+  finally:
+    for sid in list(_WARM_SESSIONS.keys()):
+      try:
+        _WARM_SESSIONS.pop(sid).close()
+      except Exception:  # pylint: disable=broad-except
+        pass
+    proto_out.close()
+  return 0
+
+
 def _cli_main() -> int:
   import argparse
   import sys
+
+  if len(sys.argv) >= 2 and sys.argv[1] == "--daemon":
+    return _run_daemon()
 
   parser = argparse.ArgumentParser(description="Thin RenderDoc Python bridge.")
   parser.add_argument("--result-file", required=True)

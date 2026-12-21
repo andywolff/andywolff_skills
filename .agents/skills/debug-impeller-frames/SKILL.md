@@ -123,3 +123,4 @@ Pair dumped pass PNGs with the `pixel-diff-images` skill (`dart .agents/skills/p
   ```
 * **Clean up temporary captures**: Remove `/tmp/*.rdc` and exported PNG directories after triage so large captures do not accumulate on disk.
 * **Canonical schema and adapter contract**: See [references/schema.md](references/schema.md) for the `schema_version: 1` JSON specification and adapter interface.
+* **Stateful MCP server for interactive triage**: See [references/mcp.md](references/mcp.md) to run `scripts/mcp_server.dart` as a local stdio MCP server that keeps a warm replay session open across queries.
