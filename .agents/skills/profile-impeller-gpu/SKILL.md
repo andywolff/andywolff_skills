@@ -1,41 +1,48 @@
 ---
 name: profile-impeller-gpu
 description: >-
-  Captures, summarizes, and diffs Android Perfetto GPU traces for Flutter
-  Impeller workloads using a zero-dependency pure-Dart CLI and Perfetto Trace
-  Processor SQL. Use when diagnosing frame pacing regressions, expensive GPU
-  render stages (binning, render, blit, resolve), GPU hardware counter trends,
-  or Flutter 1.raster CPU frame durations on Android devices. Don't use for
-  single-frame RenderDoc pixel or shader debugging (use debug-impeller-frames),
-  pixel diffing PNGs (use pixel-diff-images), or memory footprint sampling
-  (use measure-process-footprint).
+  Captures, summarizes, and diffs Perfetto GPU traces for Flutter Impeller
+  workloads across Android devices and Linux hosts using a zero-dependency
+  pure-Dart CLI and Perfetto Trace Processor SQL. Use when diagnosing frame
+  pacing regressions, expensive GPU render stages (binning, render, blit,
+  resolve), GPU hardware counter trends, or Flutter 1.raster CPU frame
+  durations. Don't use for single-frame RenderDoc pixel or shader debugging
+  (use debug-impeller-frames), pixel diffing PNGs (use pixel-diff-images), or
+  memory footprint sampling (use measure-process-footprint).
 ---
 
 # Profile Impeller GPU Timing (Perfetto)
 
-Capture Android Perfetto traces with GPU render stages, GPU hardware counters, and Flutter `1.raster` ATrace slices enabled, query them through Perfetto Trace Processor SQL, emit a normalized `schema_version: 1` JSON timing summary, and diff two traces before and after an engine change.
+Capture Android or Linux Perfetto traces with GPU render stages, GPU hardware counters, and Flutter `1.raster` slices enabled, query them through Perfetto Trace Processor SQL, emit a normalized `schema_version: 1` JSON timing summary, and diff two traces before and after an engine change.
 
 In the commands below, `{skill_dir}` refers to the directory containing this `SKILL.md`.
 
 ## 1. Prerequisites and Environment Check
 
-Verify `adb`, `trace_processor_shell`, and connected Android device `perfetto` availability:
+Verify `adb` (Android), `tracebox` or `perfetto` (Linux), and `trace_processor_shell` availability:
 
 ```bash
+# Android (default):
 dart {skill_dir}/scripts/profile_gpu.dart check
+
+# Linux local host:
+dart {skill_dir}/scripts/profile_gpu.dart check --platform linux
 ```
 
-`profile_gpu.dart` searches `TRACE_PROCESSOR_SHELL`, `PATH`, `~/.local/share/perfetto/`, `~/.local/bin/`, and `~/bin/` for `trace_processor_shell` or `trace_processor`, or accepts `--trace-processor <path>`. If missing on Linux or macOS, download the standalone binary from Perfetto:
+`profile_gpu.dart` searches `TRACE_PROCESSOR_SHELL` / `PERFETTO_BIN`, `PATH`, `~/.local/share/perfetto/`, `~/.local/bin/`, and `~/bin/` for `trace_processor_shell` / `trace_processor` and `tracebox` / `perfetto`. If missing on Linux or macOS, download the standalone Perfetto binaries:
 
 ```bash
 mkdir -p ~/.local/share/perfetto
 curl -fsSL https://get.perfetto.dev/trace_processor -o ~/.local/share/perfetto/trace_processor
-chmod +x ~/.local/share/perfetto/trace_processor
+curl -fsSL https://get.perfetto.dev/tracebox -o ~/.local/share/perfetto/tracebox
+chmod +x ~/.local/share/perfetto/trace_processor ~/.local/share/perfetto/tracebox
 ```
 
-## 2. Capture an Android Perfetto GPU Trace
+## 2. Capture a Perfetto GPU Trace (Android or Linux)
 
 Always use **profile** or **release** builds (never debug builds) when measuring GPU or raster timing regressions, and watch `gpufreq` in `gpu_counters` when diffing two runs so DVFS or thermal throttling is not mistaken for an engine regression.
+
+### Android Device over ADB
 
 On Android devices with `graphics.gpu.profiler.support=true`, enable the driver Perfetto render-stage producer before launching the target app:
 
@@ -52,6 +59,20 @@ dart {skill_dir}/scripts/profile_gpu.dart capture \
   --duration 5 \
   --output /tmp/impeller_before.pftrace
 ```
+
+### Linux Local Host
+
+On Linux hosts with real Vulkan hardware (Mesa `pps-producer` or vendor Perfetto producers), capture a local trace with `tracebox` (pass `--ftrace` if `/sys/kernel/tracing` is readable by your user):
+
+```bash
+dart {skill_dir}/scripts/profile_gpu.dart capture \
+  --platform linux \
+  --process my_flutter_app \
+  --duration 5 \
+  --output /tmp/impeller_linux_before.pftrace
+```
+
+Note that headless Linux SwiftShader uses CPU software rasterization and does not emit hardware `gpu.renderstages`.
 
 Useful options:
 

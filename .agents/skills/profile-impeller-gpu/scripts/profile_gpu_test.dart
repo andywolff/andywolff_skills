@@ -61,6 +61,27 @@ void _testPbtxGeneration() {
   _expect(scopedPbtx.contains('duration_ms: 10000'), 'expected 10000ms duration');
   _expect(scopedPbtx.contains('size_kb: 131072'), 'expected 131072 KB buffer');
 
+  const linuxConfig = PerfettoCaptureConfig(
+    platform: PerfettoPlatform.linux,
+    durationSeconds: 3,
+    enableFtrace: false,
+  );
+  final linuxPbtx = linuxConfig.toPbtx();
+  _expect(linuxPbtx.contains('name: "track_event"'), 'Linux config should enable track_event');
+  _expect(linuxPbtx.contains('name: "gpu.renderstages"'), 'Linux config should enable gpu.renderstages');
+  _expect(
+    !linuxPbtx.contains('android.surfaceflinger.frametimeline'),
+    'Linux config should omit Android FrameTimeline',
+  );
+  _expect(
+    !linuxPbtx.contains('atrace_categories'),
+    'Linux config should omit Android atrace_categories',
+  );
+  _expect(
+    !linuxPbtx.contains('name: "linux.ftrace"'),
+    'Linux config should omit linux.ftrace when enableFtrace is false',
+  );
+
   _expectThrows<ArgumentError>(
     () => const PerfettoCaptureConfig(durationSeconds: 0).toPbtx(),
     'zero duration should throw ArgumentError',

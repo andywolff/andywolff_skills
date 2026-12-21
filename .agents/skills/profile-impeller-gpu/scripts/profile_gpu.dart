@@ -8,6 +8,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'android_adb.dart' as adb;
+import 'linux_perfetto.dart' as linux_perfetto;
 import 'perfetto_config.dart';
 import 'trace_summary.dart';
 
@@ -35,16 +36,18 @@ void _printUsage() {
 Usage: dart profile_gpu.dart <command> [options]
 
 Commands:
-  check [--serial <adb-serial>] [--trace-processor <path>] [--json-out <file>]
-  capture --output <file.pftrace> [--serial <adb-serial>] [--package <pkg>]
-          [--duration <sec>] [--buffer-kb <kb>]
-          [--gpu-counters | --no-gpu-counters]
+  check [--platform android|linux] [--serial <adb-serial>]
+        [--perfetto-bin <path>] [--trace-processor <path>] [--json-out <file>]
+  capture --output <file.pftrace> [--platform android|linux]
+          [--serial <adb-serial>] [--package <pkg>] [--process <name>]
+          [--duration <sec>] [--buffer-kb <kb>] [--perfetto-bin <path>]
+          [--gpu-counters | --no-gpu-counters] [--ftrace]
           [--atrace-categories <a,b,c>] [--config-out <file.pbtx>]
           [--json-out <file>]
-  summarize <trace.pftrace> [--package <pkg>] [--trace-processor <path>]
-            [--top-slowest <n>] [--json-out <file>]
-  diff <baseline> <candidate> [--package <pkg>] [--trace-processor <path>]
-       [--json-out <file>]
+  summarize <trace.pftrace> [--package <pkg>] [--process <name>]
+            [--trace-processor <path>] [--top-slowest <n>] [--json-out <file>]
+  diff <baseline> <candidate> [--package <pkg>] [--process <name>]
+       [--trace-processor <path>] [--json-out <file>]
 ''');
 }
 
@@ -454,14 +457,90 @@ Future<int> _run(List<String> args) async {
   }
 }
 
+PerfettoPlatform _parsePlatform(String? raw) {
+  final value = (raw ?? 'android').trim().toLowerCase();
+  switch (value) {
+    case 'android':
+      return PerfettoPlatform.android;
+    case 'linux':
+      return PerfettoPlatform.linux;
+    default:
+      throw _UsageException(
+        'Unsupported --platform "$raw" (expected "android" or "linux").',
+      );
+  }
+}
+
 Future<int> _handleCheck(List<String> args) async {
   final parsed = _parseArgs(
     args,
-    valueOptions: const <String>{'serial', 'trace-processor', 'json-out'},
+    valueOptions: const <String>{
+      'platform',
+      'serial',
+      'perfetto-bin',
+      'trace-processor',
+      'json-out',
+    },
   );
 
-  final adbPath = await _which('adb');
+  final platform = _parsePlatform(parsed.options['platform']);
   final tpPath = await resolveTraceProcessorPath(parsed.options['trace-processor']);
+
+  if (platform == PerfettoPlatform.linux) {
+    final perfettoBin = await linux_perfetto.resolveLinuxPerfettoPath(
+      parsed.options['perfetto-bin'],
+    );
+    final linuxEnv = await linux_perfetto.probeLinuxEnvironment();
+    final issues = <String>[];
+    final notes = <String>[];
+
+    if (perfettoBin == null) {
+      issues.add(
+        '`tracebox` or `perfetto` not found. Download Perfetto tracebox '
+        '(https://get.perfetto.dev/tracebox) or pass --perfetto-bin <path>.',
+      );
+    }
+    if (tpPath == null) {
+      issues.add(
+        '`trace_processor_shell` not found. Download Perfetto trace processor '
+        '(https://get.perfetto.dev/trace_processor) or set TRACE_PROCESSOR_SHELL.',
+      );
+    }
+    if (linuxEnv['has_hardware_gpu_node'] != true) {
+      notes.add(
+        'No /dev/dri/renderD* hardware GPU node detected; headless SwiftShader '
+        'uses CPU software rasterization and does not emit hardware GPU render stages.',
+      );
+    }
+    if (linuxEnv['pps_producer_path'] == null) {
+      notes.add(
+        'Mesa `pps-producer` not found on PATH; hardware `gpu.renderstages` and '
+        '`gpu.counters` on Linux require a GPU driver Perfetto producer.',
+      );
+    }
+    if (linuxEnv['ftrace_readable'] != true) {
+      notes.add(
+        'Linux tracefs is not readable by the current user; `capture --platform linux` '
+        'disables `linux.ftrace` by default unless `--ftrace` is passed.',
+      );
+    }
+
+    final result = <String, dynamic>{
+      'schema_version': 1,
+      'backend': 'perfetto',
+      'platform': 'linux',
+      'ok': issues.isEmpty,
+      'perfetto_bin_path': perfettoBin,
+      'trace_processor_path': tpPath,
+      'linux_env': linuxEnv,
+      'issues': issues,
+      if (notes.isNotEmpty) 'notes': notes,
+    };
+    _emitJson(result, parsed.options['json-out']);
+    return issues.isEmpty ? 0 : 1;
+  }
+
+  final adbPath = await _which('adb');
 
   List<String> devices = const <String>[];
   String? selectedSerial;
@@ -509,6 +588,7 @@ Future<int> _handleCheck(List<String> args) async {
   final result = <String, dynamic>{
     'schema_version': 1,
     'backend': 'perfetto',
+    'platform': 'android',
     'ok': issues.isEmpty,
     'adb_path': adbPath,
     'trace_processor_path': tpPath,
@@ -529,15 +609,18 @@ Future<int> _handleCapture(List<String> args) async {
     args,
     valueOptions: const <String>{
       'output',
+      'platform',
       'serial',
       'package',
+      'process',
       'duration',
       'buffer-kb',
+      'perfetto-bin',
       'atrace-categories',
       'config-out',
       'json-out',
     },
-    flagOptions: const <String>{'gpu-counters', 'no-gpu-counters'},
+    flagOptions: const <String>{'gpu-counters', 'no-gpu-counters', 'ftrace'},
   );
 
   final outputPath = parsed.options['output'];
@@ -545,6 +628,7 @@ Future<int> _handleCapture(List<String> args) async {
     throw _UsageException('capture requires --output <file.pftrace>');
   }
 
+  final platform = _parsePlatform(parsed.options['platform']);
   final duration = int.tryParse(parsed.options['duration'] ?? '5');
   if (duration == null || duration <= 0) {
     throw _UsageException('--duration must be a positive integer');
@@ -555,6 +639,60 @@ Future<int> _handleCapture(List<String> args) async {
   }
 
   final enableGpuCounters = !parsed.flags.contains('no-gpu-counters');
+  final targetName = parsed.options['package'] ?? parsed.options['process'];
+
+  if (platform == PerfettoPlatform.linux) {
+    final perfettoBin = await linux_perfetto.resolveLinuxPerfettoPath(
+      parsed.options['perfetto-bin'],
+    );
+    if (perfettoBin == null) {
+      throw StateError(
+        'Linux `tracebox` or `perfetto` binary not found. Download Perfetto '
+        'tracebox (https://get.perfetto.dev/tracebox) or pass --perfetto-bin <path>.',
+      );
+    }
+
+    final config = PerfettoCaptureConfig(
+      platform: PerfettoPlatform.linux,
+      durationSeconds: duration,
+      bufferSizeKb: bufferKb,
+      packageName: targetName,
+      enableGpuCounters: enableGpuCounters,
+      enableFrameTimeline: false,
+      enableFtrace: parsed.flags.contains('ftrace'),
+    );
+    final pbtx = config.toPbtx();
+
+    final configOut = parsed.options['config-out'];
+    if (configOut != null && configOut.isNotEmpty) {
+      final f = File(configOut);
+      f.parent.createSync(recursive: true);
+      f.writeAsStringSync(pbtx);
+    }
+
+    final byteSize = await linux_perfetto.captureLinuxPerfettoTrace(
+      perfettoBinPath: perfettoBin,
+      pbtxConfig: pbtx,
+      localOutputPath: outputPath,
+    );
+
+    final result = <String, dynamic>{
+      'schema_version': 1,
+      'backend': 'perfetto',
+      'platform': 'linux',
+      'perfetto_bin_path': perfettoBin,
+      'output_path': File(outputPath).absolute.path,
+      'byte_size': byteSize,
+      'duration_seconds': duration,
+      'gpu_counters_enabled': enableGpuCounters,
+      'ftrace_enabled': parsed.flags.contains('ftrace'),
+      if (targetName != null) 'process': targetName,
+      if (configOut != null) 'config_path': File(configOut).absolute.path,
+    };
+    _emitJson(result, parsed.options['json-out']);
+    return 0;
+  }
+
   final categoriesRaw = parsed.options['atrace-categories'];
   final categories = (categoriesRaw != null && categoriesRaw.trim().isNotEmpty)
       ? categoriesRaw
@@ -566,9 +704,10 @@ Future<int> _handleCapture(List<String> args) async {
 
   final serial = await adb.resolveSerial(parsed.options['serial']);
   final config = PerfettoCaptureConfig(
+    platform: PerfettoPlatform.android,
     durationSeconds: duration,
     bufferSizeKb: bufferKb,
-    packageName: parsed.options['package'],
+    packageName: targetName,
     enableGpuCounters: enableGpuCounters,
     atraceCategories: categories,
   );
@@ -590,12 +729,13 @@ Future<int> _handleCapture(List<String> args) async {
   final result = <String, dynamic>{
     'schema_version': 1,
     'backend': 'perfetto',
+    'platform': 'android',
     'serial': serial,
     'output_path': File(outputPath).absolute.path,
     'byte_size': byteSize,
     'duration_seconds': duration,
     'gpu_counters_enabled': enableGpuCounters,
-    if (parsed.options['package'] != null) 'package': parsed.options['package'],
+    if (targetName != null) 'package': targetName,
     if (configOut != null) 'config_path': File(configOut).absolute.path,
   };
 
@@ -608,6 +748,7 @@ Future<int> _handleSummarize(List<String> args) async {
     args,
     valueOptions: const <String>{
       'package',
+      'process',
       'trace-processor',
       'top-slowest',
       'json-out',
@@ -633,7 +774,7 @@ Future<int> _handleSummarize(List<String> args) async {
   final summary = await _summarizeTrace(
     tracePath: parsed.positionals.first,
     traceProcessorPath: tp,
-    packageFilter: parsed.options['package'],
+    packageFilter: parsed.options['package'] ?? parsed.options['process'],
     topSlowestCount: topSlowest,
   );
   _emitJson(summary, parsed.options['json-out']);
@@ -643,20 +784,26 @@ Future<int> _handleSummarize(List<String> args) async {
 Future<int> _handleDiff(List<String> args) async {
   final parsed = _parseArgs(
     args,
-    valueOptions: const <String>{'package', 'trace-processor', 'json-out'},
+    valueOptions: const <String>{
+      'package',
+      'process',
+      'trace-processor',
+      'json-out',
+    },
   );
   if (parsed.positionals.length != 2) {
     throw _UsageException('diff requires <baseline> and <candidate> paths');
   }
 
+  final targetFilter = parsed.options['package'] ?? parsed.options['process'];
   final baseline = await _loadOrSummarize(
     inputPath: parsed.positionals[0],
-    packageFilter: parsed.options['package'],
+    packageFilter: targetFilter,
     explicitTraceProcessor: parsed.options['trace-processor'],
   );
   final candidate = await _loadOrSummarize(
     inputPath: parsed.positionals[1],
-    packageFilter: parsed.options['package'],
+    packageFilter: targetFilter,
     explicitTraceProcessor: parsed.options['trace-processor'],
   );
 

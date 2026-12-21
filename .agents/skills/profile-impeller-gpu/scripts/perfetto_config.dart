@@ -1,8 +1,11 @@
-// Pure-Dart Perfetto textproto (.pbtx) configuration generator for Android
-// Impeller GPU profiling.
+// Pure-Dart Perfetto textproto (.pbtx) configuration generator for Android and
+// Linux Impeller GPU profiling.
+
+enum PerfettoPlatform { android, linux }
 
 class PerfettoCaptureConfig {
   const PerfettoCaptureConfig({
+    this.platform = PerfettoPlatform.android,
     this.durationSeconds = 5,
     this.bufferSizeKb = 65536,
     this.packageName,
@@ -10,6 +13,7 @@ class PerfettoCaptureConfig {
     this.gpuCounterPeriodNs = 1000000,
     this.atraceCategories = defaultAtraceCategories,
     this.enableFrameTimeline = true,
+    this.enableFtrace = true,
   });
 
   static const List<String> defaultAtraceCategories = <String>[
@@ -22,6 +26,7 @@ class PerfettoCaptureConfig {
     'am',
   ];
 
+  final PerfettoPlatform platform;
   final int durationSeconds;
   final int bufferSizeKb;
   final String? packageName;
@@ -29,6 +34,7 @@ class PerfettoCaptureConfig {
   final int gpuCounterPeriodNs;
   final List<String> atraceCategories;
   final bool enableFrameTimeline;
+  final bool enableFtrace;
 
   String toPbtx() {
     if (durationSeconds <= 0) {
@@ -104,8 +110,8 @@ class PerfettoCaptureConfig {
       buf.writeln();
     }
 
-    // Optional SurfaceFlinger FrameTimeline for display pacing correlation.
-    if (enableFrameTimeline) {
+    // Android-only SurfaceFlinger FrameTimeline for display pacing correlation.
+    if (platform == PerfettoPlatform.android && enableFrameTimeline) {
       buf.writeln('data_sources: {');
       buf.writeln('  config {');
       buf.writeln('    name: "android.surfaceflinger.frametimeline"');
@@ -115,29 +121,47 @@ class PerfettoCaptureConfig {
       buf.writeln();
     }
 
-    // Ftrace scheduling, GPU frequency/memory, and ATrace Flutter slices.
-    buf.writeln('data_sources: {');
-    buf.writeln('  config {');
-    buf.writeln('    name: "linux.ftrace"');
-    buf.writeln('    target_buffer: 0');
-    buf.writeln('    ftrace_config {');
-    buf.writeln('      ftrace_events: "sched/sched_switch"');
-    buf.writeln('      ftrace_events: "sched/sched_waking"');
-    buf.writeln('      ftrace_events: "power/gpu_frequency"');
-    buf.writeln('      ftrace_events: "gpu_mem/gpu_mem_total"');
-    for (final cat in atraceCategories) {
-      final trimmed = cat.trim();
-      if (trimmed.isNotEmpty) {
-        buf.writeln('      atrace_categories: "${_escapeProtoString(trimmed)}"');
+    // Linux track_event captures Perfetto SDK / Flutter timeline slices without
+    // requiring Android ATrace.
+    if (platform == PerfettoPlatform.linux) {
+      buf.writeln('data_sources: {');
+      buf.writeln('  config {');
+      buf.writeln('    name: "track_event"');
+      buf.writeln('    target_buffer: 0');
+      buf.writeln('  }');
+      buf.writeln('}');
+      buf.writeln();
+    }
+
+    // Ftrace scheduling, GPU frequency/memory, and (on Android) ATrace slices.
+    if (enableFtrace) {
+      buf.writeln('data_sources: {');
+      buf.writeln('  config {');
+      buf.writeln('    name: "linux.ftrace"');
+      buf.writeln('    target_buffer: 0');
+      buf.writeln('    ftrace_config {');
+      buf.writeln('      ftrace_events: "sched/sched_switch"');
+      buf.writeln('      ftrace_events: "sched/sched_waking"');
+      buf.writeln('      ftrace_events: "power/gpu_frequency"');
+      buf.writeln('      ftrace_events: "gpu_mem/gpu_mem_total"');
+      if (platform == PerfettoPlatform.android) {
+        for (final cat in atraceCategories) {
+          final trimmed = cat.trim();
+          if (trimmed.isNotEmpty) {
+            buf.writeln(
+              '      atrace_categories: "${_escapeProtoString(trimmed)}"',
+            );
+          }
+        }
+        for (final app in atraceApps) {
+          buf.writeln('      atrace_apps: "${_escapeProtoString(app)}"');
+        }
       }
+      buf.writeln('    }');
+      buf.writeln('  }');
+      buf.writeln('}');
+      buf.writeln();
     }
-    for (final app in atraceApps) {
-      buf.writeln('      atrace_apps: "${_escapeProtoString(app)}"');
-    }
-    buf.writeln('    }');
-    buf.writeln('  }');
-    buf.writeln('}');
-    buf.writeln();
 
     buf.writeln('duration_ms: $durationMs');
     return buf.toString();
