@@ -2,13 +2,15 @@
 // Backend-agnostic CLI for capturing, inspecting, and diffing Impeller frames.
 //
 // Owns CLI dispatch, host/xvfb environment plumbing, canonical Impeller frame
-// JSON diffing, and adapter orchestration. Delegates RenderDoc-specific replay
-// and capture calls to the thin Python FFI bridge (adapters/renderdoc_bridge.py).
+// JSON diffing, and adapter orchestration. Delegates RenderDoc replay/capture
+// calls to adapters/renderdoc_bridge.py (Linux/Android) and macOS Metal
+// `.gputrace` calls to adapters/metal_gpudebug.dart (`gpudebug`/`gpucapture`).
 
 import 'dart:convert';
 import 'dart:io';
 
 import 'adapters/android_adb.dart' as android_adb;
+import 'adapters/metal_gpudebug.dart' as metal_gpudebug;
 import 'frame_diff.dart';
 
 void main(List<String> args) async {
@@ -32,29 +34,33 @@ class _UsageException implements Exception {
 
 void _printUsage() {
   stderr.writeln('''
-Usage: dart frame_debug.dart [--backend renderdoc] <command> [options]
+Usage: dart frame_debug.dart [--backend renderdoc|metal] <command> [options]
 
 Commands:
-  check [--json-out <file>]
+  check [--backend renderdoc|metal] [--json-out <file>]
   capture --exe <path> [--workdir <dir>] [--args <str>] --output-prefix <path>
-          [--count <n>] [--skip-frames <n>] [--timeout <sec>]
-          [--no-swiftshader] [--env KEY=VALUE]... [--json-out <file>]
+          [--backend renderdoc|metal] [--count <n>] [--skip-frames <n>]
+          [--timeout <sec>] [--no-swiftshader] [--env KEY=VALUE]...
+          [--json-out <file>]
   capture-android --package <pkg> --output-dir <dir> [--serial <adb-serial>]
                   [--activity <component>] [--api vulkan|gles]
                   [--count <n>] [--skip-frames <n>] [--delay <sec>]
                   [--timeout <sec>] [--apk <renderdoc.apk>] [--json-out <file>]
-  overview <capture> [--icd <json>] [--android-serial <serial>]
-           [--remote-path <path>] [--json-out <file>]
-  inspect <capture> --eid <id> [--disasm] [--icd <json>]
-          [--android-serial <serial>] [--remote-path <path>] [--json-out <file>]
+  overview <capture> [--backend renderdoc|metal] [--icd <json>]
+           [--android-serial <serial>] [--remote-path <path>]
+           [--device <id>] [--json-out <file>]
+  inspect <capture> --eid <id> [--disasm] [--backend renderdoc|metal]
+          [--icd <json>] [--android-serial <serial>] [--remote-path <path>]
+          [--device <id>] [--json-out <file>]
   pixel-history <capture> --x <x> --y <y> [--eid <id>] [--texture <id>]
-                [--icd <json>] [--android-serial <serial>]
-                [--remote-path <path>] [--json-out <file>]
+                [--backend renderdoc|metal] [--icd <json>]
+                [--android-serial <serial>] [--remote-path <path>]
+                [--json-out <file>]
   dump <capture> --out-dir <dir> [--eids <a,b>] [--all-passes] [--all-rts]
-       [--icd <json>] [--android-serial <serial>] [--remote-path <path>]
-       [--json-out <file>]
-  diff <baseline> <candidate> [--icd <json>] [--android-serial <serial>]
-       [--json-out <file>]
+       [--backend renderdoc|metal] [--icd <json>] [--android-serial <serial>]
+       [--remote-path <path>] [--device <id>] [--json-out <file>]
+  diff <baseline> <candidate> [--backend renderdoc|metal] [--icd <json>]
+       [--android-serial <serial>] [--device <id>] [--json-out <file>]
 ''');
 }
 
@@ -116,10 +122,25 @@ _ParsedArgs _parseArgs(
 
 String _resolveBackend(String? explicitBackend, [String? path]) {
   if (explicitBackend != null && explicitBackend.isNotEmpty) {
-    return explicitBackend;
+    final normalized = explicitBackend.toLowerCase();
+    if (normalized != 'renderdoc' && normalized != 'metal') {
+      throw _UsageException('Unsupported backend: $explicitBackend');
+    }
+    return normalized;
   }
-  if (path != null && path.toLowerCase().endsWith('.rdc')) {
-    return 'renderdoc';
+  if (path != null && path.isNotEmpty) {
+    var trimmed = path;
+    while (trimmed.length > 1 &&
+        (trimmed.endsWith('/') || trimmed.endsWith('\\'))) {
+      trimmed = trimmed.substring(0, trimmed.length - 1);
+    }
+    final lower = trimmed.toLowerCase();
+    if (lower.endsWith('.gputrace')) {
+      return 'metal';
+    }
+    if (lower.endsWith('.rdc')) {
+      return 'renderdoc';
+    }
   }
   return 'renderdoc';
 }
@@ -255,6 +276,7 @@ Future<Map<String, dynamic>> _loadOrComputeOverview(
   String? explicitBackend, {
   String? icdPath,
   String? androidSerial,
+  String? device,
 }) async {
   if (path.toLowerCase().endsWith('.json')) {
     final file = File(path);
@@ -264,8 +286,8 @@ Future<Map<String, dynamic>> _loadOrComputeOverview(
     return jsonDecode(file.readAsStringSync()) as Map<String, dynamic>;
   }
   final backend = _resolveBackend(explicitBackend, path);
-  if (backend != 'renderdoc') {
-    throw _UsageException('Unsupported backend: $backend');
+  if (backend == 'metal') {
+    return metal_gpudebug.overviewMetal(path, device: device);
   }
   return _invokeReplayBridge(
     ['overview', path],
@@ -316,12 +338,13 @@ Future<int> _run(List<String> rawArgs) async {
 
   switch (command) {
     case 'check':
-      final parsed = _parseArgs(cmdArgs, valueOptions: {'json-out'});
-      final backend = _resolveBackend(explicitBackend);
-      if (backend != 'renderdoc') {
-        throw _UsageException('Unsupported backend: $backend');
-      }
-      final res = await _invokeRenderDocBridge(['check']);
+      final parsed = _parseArgs(cmdArgs, valueOptions: {'backend', 'json-out'});
+      final backend = _resolveBackend(
+        parsed.options['backend'] ?? explicitBackend,
+      );
+      final res = backend == 'metal'
+          ? await metal_gpudebug.checkMetal()
+          : await _invokeRenderDocBridge(['check']);
       _emitJson(res, parsed.options['json-out']);
       return (res['ok'] == true) ? 0 : 1;
 
@@ -329,6 +352,7 @@ Future<int> _run(List<String> rawArgs) async {
       final parsed = _parseArgs(
         cmdArgs,
         valueOptions: {
+          'backend',
           'exe',
           'workdir',
           'args',
@@ -345,6 +369,34 @@ Future<int> _run(List<String> rawArgs) async {
       final outPrefix = parsed.options['output-prefix'];
       if (exe == null || outPrefix == null) {
         throw _UsageException('capture requires --exe and --output-prefix');
+      }
+      final backend = _resolveBackend(
+        parsed.options['backend'] ?? explicitBackend,
+        outPrefix,
+      );
+      if (backend == 'metal') {
+        int parseIntOpt(String name, int defaultVal, {int min = 0}) {
+          final raw = parsed.options[name];
+          if (raw == null) return defaultVal;
+          final val = int.tryParse(raw);
+          if (val == null || val < min) {
+            throw _UsageException('--$name must be an integer >= $min');
+          }
+          return val;
+        }
+
+        final res = await metal_gpudebug.captureMetal(
+          exe: exe,
+          outputPrefix: outPrefix,
+          workdir: parsed.options['workdir'],
+          argsString: parsed.options['args'],
+          count: parseIntOpt('count', 1, min: 1),
+          skipFrames: parseIntOpt('skip-frames', 1, min: 0),
+          timeoutSec: parseIntOpt('timeout', 30, min: 1),
+          extraEnv: parsed.multiOptions['env'] ?? const <String>[],
+        );
+        _emitJson(res, parsed.options['json-out']);
+        return 0;
       }
       final bridgeArgs = <String>[
         'capture',
@@ -506,18 +558,35 @@ Future<int> _run(List<String> rawArgs) async {
     case 'overview':
       final parsed = _parseArgs(
         cmdArgs,
-        valueOptions: {'icd', 'android-serial', 'remote-path', 'json-out'},
+        valueOptions: {
+          'backend',
+          'icd',
+          'android-serial',
+          'remote-path',
+          'device',
+          'json-out',
+        },
       );
       if (parsed.positionals.length != 1) {
         throw _UsageException('overview requires <capture>');
       }
-      final res = await _invokeReplayBridge(
-        ['overview', parsed.positionals[0]],
-        capturePath: parsed.positionals[0],
-        icdPath: parsed.options['icd'],
-        androidSerial: parsed.options['android-serial'],
-        remotePath: parsed.options['remote-path'],
+      final capturePath = parsed.positionals[0];
+      final backend = _resolveBackend(
+        parsed.options['backend'] ?? explicitBackend,
+        capturePath,
       );
+      final res = backend == 'metal'
+          ? await metal_gpudebug.overviewMetal(
+              capturePath,
+              device: parsed.options['device'],
+            )
+          : await _invokeReplayBridge(
+              ['overview', capturePath],
+              capturePath: capturePath,
+              icdPath: parsed.options['icd'],
+              androidSerial: parsed.options['android-serial'],
+              remotePath: parsed.options['remote-path'],
+            );
       _emitJson(res, parsed.options['json-out']);
       return 0;
 
@@ -525,10 +594,12 @@ Future<int> _run(List<String> rawArgs) async {
       final parsed = _parseArgs(
         cmdArgs,
         valueOptions: {
+          'backend',
           'eid',
           'icd',
           'android-serial',
           'remote-path',
+          'device',
           'json-out',
         },
         flagOptions: {'disasm'},
@@ -536,9 +607,28 @@ Future<int> _run(List<String> rawArgs) async {
       if (parsed.positionals.length != 1 || !parsed.options.containsKey('eid')) {
         throw _UsageException('inspect requires <capture> and --eid <id>');
       }
+      final capturePath = parsed.positionals[0];
+      final backend = _resolveBackend(
+        parsed.options['backend'] ?? explicitBackend,
+        capturePath,
+      );
+      if (backend == 'metal') {
+        final eid = int.tryParse(parsed.options['eid']!);
+        if (eid == null) {
+          throw _UsageException('--eid must be an integer');
+        }
+        final res = await metal_gpudebug.inspectMetal(
+          capturePath,
+          eid: eid,
+          includeDisasm: parsed.flags.contains('disasm'),
+          device: parsed.options['device'],
+        );
+        _emitJson(res, parsed.options['json-out']);
+        return 0;
+      }
       final bridgeArgs = <String>[
         'inspect',
-        parsed.positionals[0],
+        capturePath,
         '--eid',
         parsed.options['eid']!,
       ];
@@ -547,7 +637,7 @@ Future<int> _run(List<String> rawArgs) async {
       }
       final res = await _invokeReplayBridge(
         bridgeArgs,
-        capturePath: parsed.positionals[0],
+        capturePath: capturePath,
         icdPath: parsed.options['icd'],
         androidSerial: parsed.options['android-serial'],
         remotePath: parsed.options['remote-path'],
@@ -559,6 +649,7 @@ Future<int> _run(List<String> rawArgs) async {
       final parsed = _parseArgs(
         cmdArgs,
         valueOptions: {
+          'backend',
           'x',
           'y',
           'eid',
@@ -566,6 +657,7 @@ Future<int> _run(List<String> rawArgs) async {
           'icd',
           'android-serial',
           'remote-path',
+          'device',
           'json-out',
         },
       );
@@ -576,9 +668,17 @@ Future<int> _run(List<String> rawArgs) async {
           'pixel-history requires <capture>, --x <x>, and --y <y>',
         );
       }
+      final capturePath = parsed.positionals[0];
+      final backend = _resolveBackend(
+        parsed.options['backend'] ?? explicitBackend,
+        capturePath,
+      );
+      if (backend == 'metal') {
+        metal_gpudebug.pixelHistoryMetal();
+      }
       final bridgeArgs = <String>[
         'pixel-history',
-        parsed.positionals[0],
+        capturePath,
         '--x',
         parsed.options['x']!,
         '--y',
@@ -592,7 +692,7 @@ Future<int> _run(List<String> rawArgs) async {
       }
       final res = await _invokeReplayBridge(
         bridgeArgs,
-        capturePath: parsed.positionals[0],
+        capturePath: capturePath,
         icdPath: parsed.options['icd'],
         androidSerial: parsed.options['android-serial'],
         remotePath: parsed.options['remote-path'],
@@ -604,11 +704,13 @@ Future<int> _run(List<String> rawArgs) async {
       final parsed = _parseArgs(
         cmdArgs,
         valueOptions: {
+          'backend',
           'out-dir',
           'eids',
           'icd',
           'android-serial',
           'remote-path',
+          'device',
           'json-out',
         },
         flagOptions: {'all-passes', 'all-rts'},
@@ -617,9 +719,41 @@ Future<int> _run(List<String> rawArgs) async {
           !parsed.options.containsKey('out-dir')) {
         throw _UsageException('dump requires <capture> and --out-dir <dir>');
       }
+      final capturePath = parsed.positionals[0];
+      final backend = _resolveBackend(
+        parsed.options['backend'] ?? explicitBackend,
+        capturePath,
+      );
+      if (backend == 'metal') {
+        List<int>? eids;
+        if (parsed.options.containsKey('eids')) {
+          eids = parsed.options['eids']!
+              .split(',')
+              .map((s) => s.trim())
+              .where((s) => s.isNotEmpty)
+              .map((s) {
+                final v = int.tryParse(s);
+                if (v == null) {
+                  throw _UsageException('Invalid EID in --eids: $s');
+                }
+                return v;
+              })
+              .toList();
+        }
+        final res = await metal_gpudebug.dumpMetal(
+          capturePath,
+          outDir: parsed.options['out-dir']!,
+          eids: eids,
+          allPasses: parsed.flags.contains('all-passes'),
+          allRts: parsed.flags.contains('all-rts'),
+          device: parsed.options['device'],
+        );
+        _emitJson(res, parsed.options['json-out']);
+        return 0;
+      }
       final bridgeArgs = <String>[
         'dump',
-        parsed.positionals[0],
+        capturePath,
         '--out-dir',
         parsed.options['out-dir']!,
       ];
@@ -634,7 +768,7 @@ Future<int> _run(List<String> rawArgs) async {
       }
       final res = await _invokeReplayBridge(
         bridgeArgs,
-        capturePath: parsed.positionals[0],
+        capturePath: capturePath,
         icdPath: parsed.options['icd'],
         androidSerial: parsed.options['android-serial'],
         remotePath: parsed.options['remote-path'],
@@ -645,22 +779,25 @@ Future<int> _run(List<String> rawArgs) async {
     case 'diff':
       final parsed = _parseArgs(
         cmdArgs,
-        valueOptions: {'icd', 'android-serial', 'json-out'},
+        valueOptions: {'backend', 'icd', 'android-serial', 'device', 'json-out'},
       );
       if (parsed.positionals.length != 2) {
         throw _UsageException('diff requires <baseline> and <candidate>');
       }
+      final effectiveBackend = parsed.options['backend'] ?? explicitBackend;
       final baseOv = await _loadOrComputeOverview(
         parsed.positionals[0],
-        explicitBackend,
+        effectiveBackend,
         icdPath: parsed.options['icd'],
         androidSerial: parsed.options['android-serial'],
+        device: parsed.options['device'],
       );
       final candOv = await _loadOrComputeOverview(
         parsed.positionals[1],
-        explicitBackend,
+        effectiveBackend,
         icdPath: parsed.options['icd'],
         androidSerial: parsed.options['android-serial'],
+        device: parsed.options['device'],
       );
       final diff = diffOverviews(baseOv, candOv);
       _emitJson(diff, parsed.options['json-out']);
