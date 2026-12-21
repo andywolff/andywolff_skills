@@ -41,7 +41,8 @@ et build -c host_debug
 ## Step 2: Snapshot the Compiled Engine Variant
 
 To preserve your compiled binaries before modifying code or switching branches,
-snapshot the build using `snapshot_variant.dart`:
+snapshot the build using `snapshot_variant.dart` (uses APFS copy-on-write
+cloning via `cp -ac` on macOS, preserving symlinks without extra disk overhead):
 
 ```bash
 # Snapshot the current build to out/<active_build>_patched:
@@ -49,6 +50,10 @@ dart .agents/skills/personal-manage-local-engine-variants/scripts/snapshot_varia
 
 # List all available snapshots:
 dart .agents/skills/personal-manage-local-engine-variants/scripts/snapshot_variant.dart --list
+
+# Remove a specific snapshot or all snapshots when finished:
+dart .agents/skills/personal-manage-local-engine-variants/scripts/snapshot_variant.dart --clean baseline
+dart .agents/skills/personal-manage-local-engine-variants/scripts/snapshot_variant.dart --clean-all
 ```
 
 ---
