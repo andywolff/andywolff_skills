@@ -186,3 +186,10 @@ bb collect 8675453743800778209 8675453737898952849
 ```
 This is the recommended watch method when monitoring staging runs launched via `led launch`.
 
+
+### 10. Bulk pRPC & Raw LogDog Queries
+For multi-shard historical analyses or verifying retry fixes across many builds, query Buildbucket's HTTP pRPC API directly instead of looping `bb` CLI calls:
+* **Endpoints**: `https://cr-buildbucket.appspot.com/prpc/buildbucket.v2.Builds/SearchBuilds` and `GetBuild` (use `Build`-relative `mask.fields` and strip the leading `)]}'` XSSI prefix before JSON parsing).
+* **Raw Step Logs**: Fetch step `viewUrl` streams concurrently with `?format=raw` (`logs.chromium.org`) to scan passing post-fix logs for retry or recovery markers directly rather than relying on small pass-rate samples alone.
+* **Filtering**: Exclude tree-wide broken commits and release-candidate branch runs lacking the target merge commit, and verify presubmit SHA ancestry with GitHub's `compare/<merge_sha>...<head_sha>` API.
+
