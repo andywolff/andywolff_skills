@@ -1,6 +1,6 @@
 # Canonical Impeller Frame Schema (`schema_version: 1`)
 
-Every backend adapter for `debug-impeller-frames` emits `schema_version: 1` JSON documents so `frame_debug.dart` can diff and inspect captures uniformly across RenderDoc, Android, and future Metal adapters.
+Every backend adapter for `debug-impeller-frames` emits `schema_version: 1` JSON documents so `frame_debug.dart` can diff and inspect captures uniformly across RenderDoc (Linux/Android) and macOS Metal (`gpudebug`).
 
 ## `overview` Output
 
@@ -59,13 +59,13 @@ Every backend adapter for `debug-impeller-frames` emits `schema_version: 1` JSON
 
 ## `diff` Output
 
-`frame_debug.dart diff` accepts two `.rdc` files or precomputed `overview` JSON files and emits:
+`frame_debug.dart diff` accepts two captures (`.rdc` or `.gputrace`) or precomputed `overview` JSON files and emits:
 
 * `summary_deltas`: `baseline`, `candidate`, and `delta` for every numeric summary field.
 * `pass_label_deltas`: render passes grouped by target label whose pass count changed.
 * `draw_deltas_by_pass`: draw count changes grouped by render pass label.
 * `draw_deltas_by_marker`: draw count changes grouped by Impeller debug marker label.
-* `texture_deltas` and `buffer_deltas`: byte-size changes per resource name. Unnamed `Buffer <id>` entries are normalized to `<unnamed buffer>` so swapchain ring-buffer ID rotation does not mask real allocation growth.
+* `texture_deltas` and `buffer_deltas`: byte-size changes per resource name. Unnamed `Buffer <id>` entries (and `MTLBuffer <id>` entries on Metal captures) are normalized to `<unnamed buffer>` so swapchain ring-buffer ID rotation does not mask real allocation growth.
 
 ## Adapter Contract
 

@@ -3,13 +3,14 @@ name: debug-impeller-frames
 description: >-
   Captures, inspects, and diffs Flutter Impeller GPU frames using a
   backend-agnostic Dart CLI and normalized frame model across headless Linux
-  SwiftShader Vulkan and connected Android devices over ADB. Use when diagnosing
-  single-frame Impeller rendering bugs (missing clips, depth/stencil failures,
-  wrong blend state, shader uniforms), dumping intermediate render pass textures
-  to PNG, or diffing pass counts, draw calls, and GPU buffer/texture allocations
-  across a PR or across consecutive frames. Don't use for routine C++ unit test
-  runs without frame capture (use validate-engine-pr) or CPU/GPU timing traces
-  (use Perfetto).
+  SwiftShader Vulkan, connected Android devices over ADB, and macOS Metal
+  (`.gputrace` via `gpudebug`/`gpucapture`). Use when diagnosing single-frame
+  Impeller rendering bugs (missing clips, depth/stencil failures, wrong blend
+  state, shader uniforms), dumping intermediate render pass textures to PNG, or
+  diffing pass counts, draw calls, and GPU buffer/texture allocations across a
+  PR or across consecutive frames. Don't use for routine C++ unit test runs
+  without frame capture (use validate-engine-pr) or CPU/GPU timing traces (use
+  Perfetto).
 ---
 
 # Debug Impeller GPU Frames
@@ -20,17 +21,18 @@ In the commands below, `{skill_dir}` refers to the directory containing this `SK
 
 ## 1. Prerequisites and Environment Check
 
-Verify RenderDoc Python availability and host tooling:
+Verify RenderDoc Python availability (Linux/Android) or Apple `gpudebug`/`gpucapture` availability (macOS Metal):
 
 ```bash
 dart {skill_dir}/scripts/frame_debug.dart check
+dart {skill_dir}/scripts/frame_debug.dart check --backend metal
 ```
 
 When `librenderdoc.so` is present alongside `renderdoc.so`, the RenderDoc bridge automatically writes a temporary Vulkan implicit layer manifest and injects `VK_ADD_IMPLICIT_LAYER_PATH` and `ENABLE_VULKAN_RENDERDOC_CAPTURE=1` into the child process so no global Vulkan layer registration is required.
 
 For `impeller_unittests` on headless Linux with SwiftShader Vulkan, compile with `--gn-args="--use-glfw-swiftshader"` so `vk_swiftshader_icd.json` and `vulkan-data/VkLayer_khronos_validation.json` are generated in `engine/src/out/host_debug_unopt` (see `validate-engine-pr` and `flutter-engine-build`).
 
-## 2. Capture Frames Headlessly (Linux or Android)
+## 2. Capture Frames Headlessly (Linux, Android, or macOS Metal)
 
 ### Linux (`impeller_unittests` SwiftShader Vulkan)
 
@@ -65,9 +67,21 @@ dart {skill_dir}/scripts/frame_debug.dart capture-android \
   --count 1 --skip-frames 1 --delay 4
 ```
 
+### macOS Metal (`impeller_unittests` via `gpucapture`)
+
+Capture a `.gputrace` bundle on macOS using Apple's `gpucapture` CLI (see [references/macos_metal.md](references/macos_metal.md) for manual capture, device selection, and troubleshooting):
+
+```bash
+dart {skill_dir}/scripts/frame_debug.dart capture --backend metal \
+  --exe engine/src/out/host_debug_unopt_arm64/impeller_unittests \
+  --args "--gtest_filter=Play/AiksTest.CanRenderClippedBackdropFilter/Metal --enable_playground" \
+  --output-prefix /tmp/impeller_metal_cap \
+  --count 1 --skip-frames 1
+```
+
 ## 3. Single-Frame Visual Bug Triage
 
-Pass `--icd engine/src/out/host_debug_unopt/vk_swiftshader_icd.json` when replaying Linux SwiftShader Vulkan captures, or `--android-serial <adb-serial>` when replaying Android captures directly on the attached device GPU.
+Pass `--icd engine/src/out/host_debug_unopt/vk_swiftshader_icd.json` when replaying Linux SwiftShader Vulkan captures, `--android-serial <adb-serial>` when replaying Android captures directly on the attached device GPU, or pass a `.gputrace` bundle directly on macOS (auto-selects `--backend metal`).
 
 1. **Pass overview**: Emit the canonical Impeller pass tree, draw counts, and live texture/buffer inventory:
 
@@ -103,7 +117,7 @@ Pass `--icd engine/src/out/host_debug_unopt/vk_swiftshader_icd.json` when replay
 
 ## 4. Cross-Frame and Before/After PR Diffing
 
-Compare any two captures (`.rdc` files) or previously saved `overview.json` files to detect changes in render pass count, draw calls per Impeller pass label, texture memory, or buffer allocations:
+Compare any two captures (`.rdc` files or `.gputrace` bundles) or previously saved `overview.json` files to detect changes in render pass count, draw calls per Impeller pass label, texture memory, or buffer allocations:
 
 ```bash
 dart {skill_dir}/scripts/frame_debug.dart diff \
@@ -117,10 +131,11 @@ Pair dumped pass PNGs with the `pixel-diff-images` skill (`dart .agents/skills/p
 ## 5. Verification, Cleanup, and Schema Reference
 
 * **Verify non-empty captures**: A real Impeller frame capture is typically tens to hundreds of kilobytes; a ~1.5 KB `.rdc` file indicates an empty warmup frame (increase `--skip-frames`).
-* **Run pure-Dart diff tests**:
+* **Run pure-Dart unit tests** (diff engine and Metal adapter parsers):
   ```bash
   dart {skill_dir}/scripts/frame_debug_test.dart
   ```
-* **Clean up temporary captures**: Remove `/tmp/*.rdc` and exported PNG directories after triage so large captures do not accumulate on disk.
+* **Clean up temporary captures**: Remove `/tmp/*.rdc`, `/tmp/*.gputrace`, and exported PNG directories after triage so large captures do not accumulate on disk.
+* **macOS Metal (`gpudebug`/`gpucapture`) guide**: See [references/macos_metal.md](references/macos_metal.md) for `.gputrace` capture, Metal-specific behavior (such as `pixel-history` alternatives and memoryless MSAA attachments), and troubleshooting.
 * **Canonical schema and adapter contract**: See [references/schema.md](references/schema.md) for the `schema_version: 1` JSON specification and adapter interface.
-* **Stateful MCP server for interactive triage**: See [references/mcp.md](references/mcp.md) to run `scripts/mcp_server.dart` as a local stdio MCP server that keeps a warm replay session open across queries.
+* **Stateful MCP server for interactive triage (RenderDoc `.rdc` only)**: See [references/mcp.md](references/mcp.md) to run `scripts/mcp_server.dart` as a local stdio MCP server that keeps a warm replay session open across queries.

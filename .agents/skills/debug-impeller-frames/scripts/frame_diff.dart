@@ -110,25 +110,39 @@ Map<String, dynamic> diffOverviews(
   }
 
   final unnamedBufferRe = RegExp(r'^Buffer \d+$');
+  final unnamedMtlBufferRe = RegExp(r'^MTLBuffer \d+$');
 
-  String normalizeResourceName(String field, String name) {
-    if (field == 'buffers' && unnamedBufferRe.hasMatch(name)) {
-      return '<unnamed buffer>';
+  String normalizeResourceName(String field, String name, String? backend) {
+    if (field == 'buffers') {
+      if (unnamedBufferRe.hasMatch(name) ||
+          (backend == 'metal' && unnamedMtlBufferRe.hasMatch(name))) {
+        return '<unnamed buffer>';
+      }
     }
     return name;
   }
 
   List<Map<String, dynamic>> diffResources(String field) {
+    final bBackend = baseline['backend'] as String?;
+    final cBackend = candidate['backend'] as String?;
     final bMap = <String, int>{};
     for (final raw in (baseline[field] as List<dynamic>?) ?? []) {
       final r = raw as Map<String, dynamic>;
-      final name = normalizeResourceName(field, r['name'] as String? ?? '');
+      final name = normalizeResourceName(
+        field,
+        r['name'] as String? ?? '',
+        bBackend,
+      );
       bMap[name] = (bMap[name] ?? 0) + ((r['byte_size'] as num?)?.toInt() ?? 0);
     }
     final cMap = <String, int>{};
     for (final raw in (candidate[field] as List<dynamic>?) ?? []) {
       final r = raw as Map<String, dynamic>;
-      final name = normalizeResourceName(field, r['name'] as String? ?? '');
+      final name = normalizeResourceName(
+        field,
+        r['name'] as String? ?? '',
+        cBackend,
+      );
       cMap[name] = (cMap[name] ?? 0) + ((r['byte_size'] as num?)?.toInt() ?? 0);
     }
     final allNames = {...bMap.keys, ...cMap.keys}.toList()..sort();
