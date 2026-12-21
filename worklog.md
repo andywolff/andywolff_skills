@@ -24,7 +24,7 @@ PR descriptions or code comments instead.
 - [ ] **Platform Views Testing**: Always synchronize screenshots by awaiting a native draw event (e.g., overriding `onDraw(Canvas)`) rather than a simple frame-delay loop.
 - [ ] **Workspace Isolation**: Use Git worktrees when running concurrent agents; copy untracked `.agents/skills/personal-*` symlinks to new worktrees.
 - [ ] **CLI Outputs**: Redirect verbose command outputs (e.g. log queries) to a file to prevent console truncation.
-- [ ] **Asynchronous Monitoring**: Prefer blocking watch/wait commands (e.g., `bb collect`) over polling loops for background tasks; avoid `gh pr checks --watch` due to `Merge Queue Guard`.
+- [ ] **Asynchronous Monitoring**: Prefer blocking watch/wait commands (e.g., `bb collect`) over polling loops for background tasks, avoid `gh pr checks --watch` due to `Merge Queue Guard`, and check both `mergeable` status (`flutter-dashboard` skips CI on merge conflicts) and `ci.yaml validation` if `bb ls` returns no builds after adding `CICD`.
 - [ ] **Warning & Lint Suppression**: Prioritize resolving compiler/linter warnings at code level; obtain confirmation before using suppression annotations (e.g. `@Suppress`, ignores).
 - [ ] **Gradle Commands workingDirectory**: Run `./gradlew` (or `gradlew.bat`) commands with `workingDirectory` set to the `android/` subdirectory where `settings.gradle` resides, using an absolute path to the executable.
 - [ ] **Local Linter Masking**: Delete untracked local
@@ -62,6 +62,17 @@ PR descriptions or code comments instead.
 - [ ] **Wide-Gamut Golden Screenshot Quantization**: Skia Gold ingests 8-bit PNGs, so Impeller 10-bit wide-gamut surfaces (`kB10G10R10A10XR`) are quantized and clamped to 8-bit DeviceRGB by `MetalGoldenScreenshotter`. Test lossless out-of-gamut float coordinates directly with `rawExtendedRgba128` instead.
 - [ ] **Verbatim Reland Isolation**: When relanding a reverted pull request, keep the reland PR verbatim to the original landing. Split subsequent reviewer feedback or speculative adjustments into dedicated follow-up PRs to prevent conflating reland regressions with new changes.
 - [ ] **Active Agent Worktree Protection**: Check presence locks (`~/.gemini/jetski/presence/*.lock`) against `conversation_summaries.db` before cleaning up worktrees to avoid removing workspaces with active sessions or orchestrators.
+- [ ] **CLI Stderr Redirection**: Redirect `stderr` (`2>&1`) when capturing output from CLI tools (such as `led launch`) in shell scripts under `set -e` / `pipefail`.
+- [ ] **macOS arm64 In-Place Binary Overwrite SIGKILL**: Copy rebuilt binaries to a fresh inode and re-sign with `codesign -s - -f` if in-place overwrites trigger kernel code-signature `SIGKILL` (`137`).
+- [ ] **Sandboxed Dart Subprocess PATH Fallbacks**: Fall back to `/usr/bin/<cmd>` or `/bin/<cmd>` on `ProcessException` in Dart CLI scripts when sandboxed `PATH` prefixes cause `posix_spawnp` `EPERM`.
+- [ ] **macOS Sandbox `pbcopy` & `dart format`**: Verify `pbcopy` writes with `pbpaste` (Seatbelt sandboxes silently drop pasteboard writes while exiting `0`), and pass `--suppress-analytics` to `dart format` when `~/.dart-tool` is not writable.
+- [ ] **Staging Pending GitHub Review Thread Replies**: Create or reuse a `PENDING` review via GraphQL `addPullRequestReview` (omitting `event`) and attach draft replies via `addPullRequestReviewThreadReply` using `gh api graphql --input <file.json>`.
+- [ ] **Cross-Platform Dart Subprocess Tests & Windows `Process.kill`**: Spawn `Platform.resolvedExecutable` on temporary `.dart` scripts rather than `/bin/sh`, and use `process.kill()` on Windows instead of `ProcessSignal.sigkill`.
+- [ ] **Unawaited Async Closure Exception Guarding**: Always include a `catch` block inside `unawaited(() async { try { ... } finally { ... } }())` callbacks so exceptions do not crash the root zone.
+- [ ] **Skia AutoRoller Manual Rolls**: Stop the roller and trigger a Manual Roll via the AutoRoller UI (rather than reopening an automatic roll) when pushing coordinated `DEPS` and GN `sources` fixups onto a bot branch.
+- [ ] **`Shell` Non-Release Warnings (`FML_LOG(IMPORTANT)`)**: Gate actionable non-release developer warnings in `Shell` with `#if !FLUTTER_RELEASE` and `FML_LOG(IMPORTANT)` (shipped debug engines define `NDEBUG` and default `min_log_level` to `kLogError`).
+- [ ] **Debug-Only Guards in Captured C++ Lambdas**: Never wrap the entire body of a capturing lambda in `#if IMPELLER_DEBUG` / `#ifndef NDEBUG`, as release builds fail `-Wunused-lambda-capture` under `-Werror`.
+- [ ] **No Unit Tests for Integration Suites or Suite Runners**: Do not add host unit test suites (`src/test` or `*_tests_test.dart`) or DI mocking scaffolding for pure integration/smoke test packages or bot suite runners.
 
 ---
 
@@ -242,7 +253,7 @@ Detailed instructions for running Android instrumented tests with a local engine
 
 ### Asynchronous Monitoring: Watch Mode over Polling
 * **Rule**: When monitoring the status of any background process, PR build, or external resource, always prefer using a blocking "watch" or "collect" command (e.g., `bb collect` or event-based listeners) in a background task over periodic polling loops.
-* **LUCI Build Monitoring**: Use `bb collect $(bb ls -t buildset:sha/git/<sha> flutter/try -id)` to wait for presubmit builds to finish.
+* **LUCI Build Monitoring**: Pass `-n 500` when listing builds (`bb ls -n 500 -t buildset:sha/git/<sha> -id`) and pass the literal build IDs to `bb collect` to wait for presubmit builds to finish. If `bb ls` returns empty after adding the `CICD` label, check PR `mergeable` status first (Cocoon skips scheduling while `CONFLICTING`) and inspect the `ci.yaml validation` check-run (a stale branch base predating a `.ci.yaml` builder removal aborts LUCI scheduling while leaving `Dashboard Checks` in `QUEUED`).
 * **PR Checks Watch Limitation**: Avoid using `gh pr checks <pr> --watch` on Flutter repo PRs because the `Merge Queue Guard` status check remains indefinitely in a `pending` state for draft/non-queued PRs, preventing the command from ever exiting.
 
 ---
@@ -276,6 +287,51 @@ Detailed instructions for running Android instrumented tests with a local engine
 
 ---
 
+### CLI Stderr Redirection in Scripts
+* **Rule**: Redirect `stderr` to `stdout` (`2>&1`) when capturing output from CLI tools (such as `led launch`) in shell automation scripts.
+* **Rationale**: Several developer tools emit job URLs and diagnostics exclusively to `stderr` while leaving `stdout` empty, causing piped commands like `grep` to fail under `set -euo pipefail`.
+
+---
+
+### macOS arm64 In-Place Binary Overwrite Code-Signing Cache
+* **Rule**: When overwriting a compiled binary in-place on Apple Silicon macOS triggers immediate `SIGKILL` (`137`), copy the binary to a temporary file for a fresh inode, move it into place atomically, and re-sign with `codesign -s - -f`.
+* **Rationale**: The macOS arm64 kernel caches ad-hoc code-signature page hashes per vnode/inode, so in-place overwrites leave stale hashes that terminate execution before `main`.
+
+---
+
+### Sandboxed Dart Subprocess PATH Fallbacks & Sandbox Tooling
+* **Rule**:
+  - In standalone Dart CLI scripts invoking system utilities (`git`, `du`, `df`, `cp`), catch `ProcessException` and retry against `/usr/bin/<cmd>` or `/bin/<cmd>`. On macOS, `posix_spawnp` aborts immediately on `EPERM` from sandboxed `PATH` prefixes instead of continuing to `/usr/bin`.
+  - Pass `--suppress-analytics` to `dart format` inside sandboxes where `~/.dart-tool` is not writable (avoid passing `dartdev`-only flags when executing `.dart` scripts directly via `Platform.resolvedExecutable`).
+  - Verify `pbcopy` writes with `pbpaste` on macOS: Seatbelt sandboxes silently drop pasteboard writes while exiting `0`.
+
+---
+
+### Staging Pending GitHub Review Thread Replies
+* **Rule**: To stage PR review thread replies as private `Pending` drafts on GitHub, create or reuse a `PENDING` review via GraphQL `addPullRequestReview` (omitting `event`), verify `state == "PENDING"`, and batch `addPullRequestReviewThreadReply` calls with `pullRequestReviewId` using `gh api graphql --input <payload.json>` so backticks are never evaluated by the shell.
+
+---
+
+### Cross-Platform Dart Subprocess Tests & Unawaited Async Guards
+* **Rule**:
+  - In Dart host unit tests that spawn subprocesses, invoke `Platform.resolvedExecutable` on temporary `.dart` scripts rather than `/bin/sh`, and use `process.kill()` on Windows instead of `ProcessSignal.sigkill` (which throws on Windows).
+  - Always include a `catch` block inside `unawaited(() async { try { ... } finally { ... } }())` callbacks so exceptions do not escape into the root zone and crash the runner isolate.
+
+---
+
+### Skia AutoRoller Manual Rolls
+* **Rule**: When a dependency roll requires coordinated build-graph updates (such as GN `dart_library` `sources`), stop the Skia AutoRoller and trigger a **Manual Roll** via the AutoRoller UI rather than reopening an automatic roll, then push fixups to the manual roll branch (`maintainer_can_modify: true`).
+* **Rationale**: The AutoRoller poll loop automatically re-closes open automatic rolls while stopped and replaces failed automatic rolls when active, whereas Manual Roll PRs stay open while stopped.
+
+---
+
+### C++ Non-Release Warnings & Debug-Only Lambda Guards
+* **Rule**:
+  - Gate actionable non-release developer warnings in `Shell` with `#if !FLUTTER_RELEASE` and `FML_LOG(IMPORTANT)`. Shipped debug engines define `NDEBUG` (compiling out `FML_DLOG`) and default `min_log_level` to `fml::kLogError` (silencing `FML_LOG(WARNING)`).
+  - Never wrap the entire body of a capturing C++ lambda inside `#if IMPELLER_DEBUG` or `#ifndef NDEBUG`. Release builds under `-Werror` fail with `-Wunused-lambda-capture`. Guard the entire closure or use a release-safe no-op.
+
+---
+
 ## Agent Guidelines & Steering
 
 ### Course Corrections & General Steering
@@ -295,6 +351,7 @@ Detailed instructions for running Android instrumented tests with a local engine
 * **Multi-line Automation Scripts to Scratch**: Always write multi-line scripts or automated test execution loops to dedicated scratch files before executing them, rather than executing large inline command-line blocks directly.
 * **Handling Authentication Errors**: At the very first sign of an authentication failure (e.g. `gcert`, `glogin`, SSO cookie expiration), stop immediately and notify the user. Never skirt around authentication problems, disable tooling configurations, or switch to sibling worktrees/alternate checkouts to work around missing credentials. Ask the user to refresh credentials first.
 * **Verbatim Reland Isolation**: When relanding a reverted pull request, keep the reland PR verbatim to the original landing. Split subsequent reviewer feedback or speculative adjustments into dedicated follow-up PRs to prevent conflating reland regressions with new changes.
+* **No Unit Tests for Integration Suites or Suite Runners**: Do not add separate unit test suites (`src/test` or `*_tests_test.dart`) or dependency-injection mocking scaffolding for pure integration/smoke test packages or bot suite runners. Keeping small helpers inline avoids test-of-a-test bloat and shrinks review diffs.
 
  
 

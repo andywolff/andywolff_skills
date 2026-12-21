@@ -68,3 +68,17 @@ Split build and execution to avoid repeated remote Maven resolution:
   -Plocal-engine-build-mode=debug \
   -Ptarget-platform=android-arm64
 ```
+
+## 4. Troubleshooting & Test Authoring Notes
+
+- **Shared Kotlin test helpers:** Place helpers shared between JVM `test` and instrumented `androidTest` in `src/sharedTest/kotlin` and register `getByName("test").java.directories.add("src/sharedTest/kotlin")` and `getByName("androidTest").java.directories.add("src/sharedTest/kotlin")` inside `android.sourceSets` (using `directories.add` instead of deprecated `srcDir`) rather than putting test code in `src/main`.
+- **Logcat marker filtering:** When scanning `logcat` after an in-process `Log.i(TAG, marker)` boundary, pass `$TAG:I *:W` rather than a bare `*:W` filter so `INFO` markers are not stripped.
+- **Benign HWUI / EGL warnings:** Ignore `Failed to choose config with EGL_SWAP_BEHAVIOR_PRESERVED` on SwiftShader/emulators and exclude `'error = EGL_SUCCESS'` (not bare `'EGL_SUCCESS'`, which can mask `eglInitialize(...) failed (EGL_SUCCESS)`). Match explicit fatal EGL and host-pipe errors (`EGL_NOT_INITIALIZED`, `EGL_BAD_CONFIG`, `EGL_BAD_SURFACE`, `EGL_CONTEXT_LOST`, `eglInitialize(...) failed (...)`, `Failed to establish connection with the host`, `vulkan: Failed to get host connection`).
+- **Emulator userspace compositor recovery:** If restoring an emulator QuickBoot snapshot across a host renderer change leaves `SurfaceFlinger` returning solid-black `screencap` frames, restart Android userspace without restarting QEMU:
+  ```bash
+  adb root
+  adb shell setprop sys.boot_completed 0
+  adb shell stop
+  adb shell start
+  ```
+  Clearing `sys.boot_completed` beforehand is required because `stop` does not reset system properties.

@@ -40,6 +40,10 @@ git -C {primary_repo} worktree add --no-track -b {branch_name} {branch_name} ups
 
 When skills are linked globally via `manage-personal-skills --global`, new worktrees discover them automatically with no per-worktree symlinking needed. Use per-worktree symlinking only if a repository specifically requires repo-local `.agents/skills/` links.
 
+In lightweight framework or docs-only worktrees (without a full engine `gclient sync`):
+- Run `dart pub get --enforce-lockfile` to populate `.dart_tool/package_config.json` without dirtying tracked `pubspec.lock`, and reuse a sibling worktree's cached `bin/cache/dart-sdk/bin/dart` binary for analysis and tests.
+- Pass `--no-verify` to `git push` if the engine `pre-push` hook fails due to a missing synced `dart` binary or a stale `origin/master` merge-base (or update `origin/master` to match `upstream/master`).
+
 ## 3. Isolating `.gclient` in Engine Worktrees
 
 Every sibling worktree that syncs or builds Flutter engine code must have its own root `.gclient` targeting `"name": "."` before running `gclient sync`. If `{worktree_path}/.gclient` is missing, `gclient` walks up to the parent directory and can hydrate ~27 GB into a parent `engine/src` tree instead of the worktree.
@@ -82,3 +86,5 @@ Before removing any worktree:
    git -C {primary_repo} worktree prune
    git -C {primary_repo} branch -D {branch_name}
    ```
+   > [!NOTE]
+   > When removing the active session's own worktree, run `cd {primary_repo}`, `git worktree remove --force {worktree_path}`, `git worktree prune`, and `git branch -D {branch_name}` together in a single script so deleting the current working directory does not break subsequent command spawns.
