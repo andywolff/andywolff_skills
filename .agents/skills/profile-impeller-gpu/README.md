@@ -6,9 +6,9 @@ This skill provides a zero-dependency pure-Dart CLI (`scripts/profile_gpu.dart`)
 
 - Dart SDK 3.5 or newer (`dart` on `PATH`, no `dart pub get` required)
 - Platform profiling tools:
-  - **macOS / iOS:** Xcode Command Line Tools providing `xcrun xctrace` and the `Metal System Trace` template
-  - **Android:** `adb` plus Perfetto `trace_processor`
-  - **Linux (real Vulkan hardware):** Perfetto `tracebox` (or `perfetto`) and `trace_processor`
+  - **macOS / iOS:** Full `Xcode.app` installed and selected with `xcode-select -s /Applications/Xcode.app/Contents/Developer` (standalone Xcode Command Line Tools do not include `xctrace` or the `Metal System Trace` template)
+  - **Android:** `adb`, `python3` (if using the `get.perfetto.dev` launcher script below), and Perfetto `trace_processor`
+  - **Linux (real Vulkan hardware):** `python3` (if using the `get.perfetto.dev` launcher scripts), Perfetto `tracebox` (or `perfetto`) and `trace_processor`, plus a GPU driver Perfetto producer (such as Mesa `pps-producer`) and a `/dev/dri/renderD*` device node. Headless SwiftShader software Vulkan does not emit hardware `gpu.renderstages`.
 
 ## 1. Install and Register the Skill
 
@@ -37,7 +37,7 @@ git clone https://github.com/andywolff/andywolff_skills.git /path/to/andywolff_s
 
 ### macOS and iOS (`xcrun xctrace`)
 
-No extra installation is needed beyond Xcode. Verify `xctrace` and the `Metal System Trace` template:
+Ensure full Xcode is active via `xcode-select`, then verify `xctrace` and the `Metal System Trace` template:
 
 ```sh
 dart /path/to/andywolff_skills/.agents/skills/profile-impeller-gpu/scripts/profile_gpu.dart check --platform macos
@@ -46,9 +46,9 @@ dart /path/to/andywolff_skills/.agents/skills/profile-impeller-gpu/scripts/profi
 
 ### Android and Linux (Perfetto)
 
-`profile_gpu.dart` looks for `trace_processor_shell` / `trace_processor` and `tracebox` / `perfetto` via `TRACE_PROCESSOR_SHELL`, `PERFETTO_BIN`, `PATH`, `~/.local/share/perfetto/`, `~/.local/bin/`, and `~/bin/`.
+`profile_gpu.dart` looks for `trace_processor_shell` / `trace_processor` and `tracebox` / `perfetto` via `TRACE_PROCESSOR_SHELL`, `PERFETTO_BIN`, `PATH`, `~/.local/share/perfetto/`, `~/.local/bin/`, and `~/bin/` (or explicit `--trace-processor` / `--perfetto-bin` flags).
 
-1. Install the standalone Perfetto binaries if they are not already on `PATH`:
+1. Install the `get.perfetto.dev` launcher scripts if Perfetto tools are not already on `PATH` (these are Python 3 wrappers that download the native Perfetto binaries on first run and require network access on that first invocation):
 
 ```sh
 mkdir -p ~/.local/share/perfetto
@@ -57,17 +57,20 @@ curl -fsSL https://get.perfetto.dev/tracebox -o ~/.local/share/perfetto/tracebox
 chmod +x ~/.local/share/perfetto/trace_processor ~/.local/share/perfetto/tracebox
 ```
 
-2. On Android devices supporting `graphics.gpu.profiler.support=true`, enable the GPU render-stage producer before launching your profile or release build:
+2. Verify your environment for the target platform (on Android, `check` also reports `gpu_profiler_support` and `gpu_profiler_perfetto` for each connected device):
+
+```sh
+# Android (requires adb):
+dart /path/to/andywolff_skills/.agents/skills/profile-impeller-gpu/scripts/profile_gpu.dart check
+
+# Linux local host:
+dart /path/to/andywolff_skills/.agents/skills/profile-impeller-gpu/scripts/profile_gpu.dart check --platform linux
+```
+
+3. On Android devices where `check` reports `gpu_profiler_support: true`, enable the GPU render-stage producer before launching your profile or release build:
 
 ```sh
 adb -s <adb-serial> shell setprop debug.graphics.gpu.profiler.perfetto 1
-```
-
-3. Verify your environment:
-
-```sh
-dart /path/to/andywolff_skills/.agents/skills/profile-impeller-gpu/scripts/profile_gpu.dart check
-dart /path/to/andywolff_skills/.agents/skills/profile-impeller-gpu/scripts/profile_gpu.dart check --platform linux
 ```
 
 ## 3. Verification

@@ -6,9 +6,9 @@ This skill provides a zero-dependency pure-Dart CLI (`scripts/frame_debug.dart`)
 
 - Dart SDK 3.5 or newer (`dart` on `PATH`, no `dart pub get` required)
 - One or more capture backends depending on your platform:
-  - **macOS Metal:** Xcode Command Line Tools providing `gpucapture` and `gpudebug` (no Python or RenderDoc required)
+  - **macOS Metal:** Full Xcode and Xcode Command Line Tools providing `gpucapture` and `gpudebug` (no Python or RenderDoc required)
   - **Linux SwiftShader Vulkan:** Python 3, `xvfb-run`, and RenderDoc Python bindings (`renderdoc.so` and `librenderdoc.so`)
-  - **Android over ADB:** `adb`, RenderDoc Python bindings, and the RenderDoc Android APK (`org.renderdoc.renderdoccmd.arm64.apk`)
+  - **Android over ADB:** `adb`, RenderDoc Python bindings, and the RenderDoc Android APK (`org.renderdoc.renderdoccmd.arm64.apk` or `arm32`)
 
 ## 1. Install and Register the Skill
 
@@ -38,7 +38,7 @@ git clone https://github.com/andywolff/andywolff_skills.git /path/to/andywolff_s
 
 ### macOS Metal (`gpucapture` / `gpudebug`)
 
-No extra installation is needed beyond Xcode. Verify tool availability:
+No extra installation is needed beyond full Xcode and Xcode Command Line Tools. Verify tool availability:
 
 ```sh
 dart /path/to/andywolff_skills/.agents/skills/debug-impeller-frames/scripts/frame_debug.dart check --backend metal
@@ -50,10 +50,15 @@ See [references/macos_metal.md](references/macos_metal.md) for `.gputrace` captu
 
 `frame_debug.dart` looks for RenderDoc's Python module (`renderdoc.so`) and shared library (`librenderdoc.so`) in `${RENDERDOC_PYTHON_DIR:-$HOME/.renderdoc_python}` and automatically wraps headless calls in `xvfb-run -a` when `DISPLAY` is unset.
 
-1. Place your RenderDoc Python build artifacts (`renderdoc.so` and `librenderdoc.so`) in `~/.renderdoc_python/` (or point `RENDERDOC_PYTHON_DIR` to your build directory). When `librenderdoc.so` sits alongside `renderdoc.so`, the bridge injects a temporary Vulkan implicit layer manifest automatically, so no global Vulkan layer registration is required.
-2. For Android device captures, place `org.renderdoc.renderdoccmd.arm64.apk` under `~/.renderdoc_python/plugins/android/` (or pass `--apk /path/to/apk` at capture time). See [references/android.md](references/android.md) for manifest pinning and remote replay troubleshooting.
-3. For Linux `impeller_unittests`, build with `--gn-args="--use-glfw-swiftshader"` so `vk_swiftshader_icd.json` is generated in `engine/src/out/host_debug_unopt`.
-4. Verify your environment:
+1. **Install RenderDoc Python bindings:** Official RenderDoc binary tarballs and most distro packages do not ship `renderdoc.so`. Build RenderDoc from source with Python bindings enabled (`-DENABLE_PYRENDERDOC=ON`, matching your host `python3` minor version) and copy the resulting `renderdoc.so` and `librenderdoc.so` into `~/.renderdoc_python/` (or point `RENDERDOC_PYTHON_DIR` to the build directory). When `librenderdoc.so` sits alongside `renderdoc.so`, the bridge injects a temporary Vulkan implicit layer manifest automatically, so no global Vulkan layer registration is required.
+2. **Android APK (optional):** Extract `org.renderdoc.renderdoccmd.arm64.apk` (or `arm32` for `armeabi-v7a`) from an official RenderDoc release tarball (`share/renderdoc/plugins/android/`) and place it under `~/.renderdoc_python/plugins/android/`. You can also pass `--apk /path/to/apk` to `capture-android` (note that `--android-serial` remote replay commands look in `~/.renderdoc_python/plugins/android/` automatically and do not accept `--apk`). See [references/android.md](references/android.md) for manifest pinning and remote replay troubleshooting.
+3. **Linux SwiftShader Vulkan builds:** Compile `impeller_unittests` with SwiftShader enabled so `vk_swiftshader_icd.json` is generated in `engine/src/out/host_debug_unopt`:
+
+```sh
+et build -c host_debug_unopt --gn-args="--use-glfw-swiftshader" //flutter/impeller:impeller_unittests
+```
+
+4. **Verify your environment:** Run `check` and inspect the JSON output to confirm `librenderdoc` (plus `xvfb_run` on headless Linux or `adb` on Android) are non-null, since `check` exits `0` whenever `renderdoc.so` imports cleanly:
 
 ```sh
 dart /path/to/andywolff_skills/.agents/skills/debug-impeller-frames/scripts/frame_debug.dart check
