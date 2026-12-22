@@ -143,3 +143,5 @@ If `et lint` fails with `runtime_stage_types_flatbuffers.h file not found`, comp
 ```bash
 engine/src/flutter/bin/et build -c host_debug //flutter/impeller:impeller_unittests
 ```
+
+When running `dart analyze` inside a read-only sandbox, pass `dart --suppress-analytics analyze` to avoid telemetry file write errors.

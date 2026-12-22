@@ -32,6 +32,7 @@ Apply these guardrails before pushing:
 - **Vulkan and hardware-buffer paths:** Verify both fixes and hardware repros with Vulkan Validation Layers (VVL) enabled and confirm zero validation errors before treating the change or repro as complete.
 - **Post-rebase diff check:** After every rebase or merge conflict resolution, inspect the full `git diff upstream/master...HEAD` before pushing to catch duplicate symbols or conflict leftovers.
 - **Reviewer suggestions and local verification:** When addressing a reviewer's concrete suggestion, implement it directly unless you verify a real compiler, linter, or behavioral flaw locally before proposing an alternative.
+- **Drafting review replies:** Write replies to incoming PR comments in first-person ("I"), keep routine confirmations brief without repeating details visible in the diff, and omit commit hashes unless needed to disambiguate between multiple commits when prose would be awkward.
 
 ## 3. Test Quality, Negative Verification, and Golden Fixtures
 
@@ -53,7 +54,7 @@ Apply any agreed simplifications, re-run formatting, linting, and targeted tests
 
 ## 5. Multi-Model Adversarial Self-Review
 
-Before graduating a non-trivial PR from draft, run an independent adversarial review across two distinct top-tier model families at high reasoning effort when multi-model review tooling is available (or suggest running one if the diff touches lifetimes or concurrency). Give both reviewers the same comprehensive full-diff mandate rather than splitting concerns between them, and keep their reviews independent so neither anchors on the other. Ask both reviewers to perform a complete review of the net diff and tests with extra focus on:
+Before graduating a non-trivial PR from draft, run an independent adversarial review across two distinct top-tier model families at high reasoning effort when multi-model review tooling is available (or suggest running one if the diff touches lifetimes or concurrency). Follow `review-flutter-pr` when available so both reviewers receive the same comprehensive full-diff mandate rather than splitting concerns between them, and keep their reviews independent so neither anchors on the other. Ask both reviewers to perform a complete review of the net diff and tests with extra focus on:
 
 - Object lifetimes, teardown ordering, and cross-thread data races.
 - False-positive unit tests that would still pass if the fix were removed.
@@ -65,7 +66,7 @@ Verify every reported issue directly in source code before changing code, note w
 
 When the user approves committing and opening the PR:
 
-1. **Squash to one commit** on the branch (unless maintaining intentionally stacked PRs) and verify pre-push formatting passes cleanly.
+1. **Squash to one commit** on the branch (unless maintaining intentionally stacked PRs), verify pre-push formatting passes cleanly, and run `gh auth status` before pushing over HTTPS so expired credentials do not hang on an interactive prompt.
 2. **Check base-commit age (read-only):** For `flutter/flutter` PRs, verify that the branch's base commit (`git show -s --format=%ci "$(git merge-base upstream/master HEAD)"`, or `gh api "repos/flutter/flutter/commits/$(gh pr view <PR> -R flutter/flutter --json baseRefOid -q .baseRefOid)" --jq .commit.author.date` for an open PR) is within the 7-day `@auto-submit` limit before opening, promoting from draft, or landing, so any needed merge or rebase happens before review approvals would be dismissed.
 3. **Open as a draft PR without triggering full CI:** Run `gh pr create --draft` so the user can inspect the diff in GitHub UI and iterate without burning LUCI CI capacity. Never apply the `CICD` or `autosubmit` labels automatically; treat both as requiring explicit human confirmation (or manual action). When promoting a draft PR to ready (`gh pr ready`) or observing `Awaiting CICD label` queued on a ready PR, note that `flutter-dashboard[bot]` does not auto-add `CICD` on draft promotion (and `Tree_analyze` / `Mac_arm64_verify_binaries` may need a rerun if `Wait for Engine Build` timed out after 130 minutes) and ask whether to apply `CICD`.
 4. **Write a self-contained public PR description:** Explain the symptom, root cause, fix, and test verification clearly for external reviewers. Keep private or internal-only tracking details out of the PR text, and only check PR template boxes that actually apply.
