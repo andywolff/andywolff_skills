@@ -283,7 +283,7 @@ Map<String, dynamic> _handlePostToolUse(
     return const <String, dynamic>{};
   }
   final cmd = _extractCommandLine(payload);
-  if (toolName == 'run_command' && cmd != null && _isReadOnlyCommand(cmd)) {
+  if (cmd != null && _isReadOnlyCommand(cmd)) {
     return const <String, dynamic>{};
   }
 
