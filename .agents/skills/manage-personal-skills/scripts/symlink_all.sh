@@ -11,9 +11,9 @@ SKILLS_REPO_ROOT="${SKILLS_REPO_ROOT:-$DEFAULT_SKILLS_REPO_ROOT}"
 PARENT_DIR="${PARENT_DIR:-$DEFAULT_PARENT_DIR}"
 
 # Support `--global [--config-dir <dir>] [--skills <a,b,c>]` to register curated
-# skills in `skills.json` and symlink standing rules into a global agent config
-# directory (default: ${AGENT_CONFIG_DIR:-$HOME/.gemini/config}) without
-# per-worktree setup.
+# skills in `skills.json` and standing rules in `rules.json` inside a global
+# agent config directory (default: ${AGENT_CONFIG_DIR:-$HOME/.gemini/config})
+# without per-worktree setup.
 if [ "$1" = "--global" ]; then
   shift
   CONFIG_DIR="${AGENT_CONFIG_DIR:-$HOME/.gemini/config}"
@@ -38,8 +38,9 @@ if [ "$1" = "--global" ]; then
   SKILLS_SOURCE="$SKILLS_REPO_ROOT/.agents/skills"
   SKILLS_JSON="$CONFIG_DIR/skills.json"
   SKILLS_DIR="$CONFIG_DIR/skills"
-  RULES_DEST="$CONFIG_DIR/rules"
-  mkdir -p "$CONFIG_DIR" "$RULES_DEST"
+  RULES_JSON="$CONFIG_DIR/rules.json"
+  RULES_DIR="$CONFIG_DIR/rules"
+  mkdir -p "$CONFIG_DIR"
 
   echo "Registering personal skills in $SKILLS_JSON..."
   python3 - "$SKILLS_JSON" "$SKILLS_SOURCE" "$SELECTED_SKILLS" "$SKILLS_DIR" <<'PY'
@@ -102,15 +103,61 @@ if skills_dir.is_dir():
             item.unlink()
 PY
 
-  echo "Linking rules into $RULES_DEST..."
-  for rule_file in writing-style.md communication.md flutter-engine-builds.md; do
-    if [ -f "$SKILLS_REPO_ROOT/$rule_file" ]; then
-      echo "  - $rule_file"
-      ln -sfn "$SKILLS_REPO_ROOT/$rule_file" "$RULES_DEST/$rule_file"
-    fi
-  done
+  echo "Registering standing rules in $RULES_JSON..."
+  python3 - "$RULES_JSON" "$SKILLS_REPO_ROOT" "$RULES_DIR" <<'PY'
+import json
+import os
+import sys
+from pathlib import Path
 
-  echo "Done registering global skills and linking rules in $CONFIG_DIR."
+rules_json = Path(sys.argv[1])
+repo_root = os.path.normpath(sys.argv[2])
+rules_dir = Path(sys.argv[3])
+
+candidate_rules = [
+    "communication.md",
+    "flutter-engine-builds.md",
+    "writing-style.md",
+]
+include_only = []
+for rule_file in candidate_rules:
+    if (Path(repo_root) / rule_file).is_file():
+        print(f"  - {rule_file}")
+        include_only.append(rule_file)
+
+if rules_json.exists():
+    data = json.loads(rules_json.read_text(encoding="utf-8"))
+else:
+    data = {}
+
+entries = data.get("entries")
+if not isinstance(entries, list):
+    entries = []
+
+if include_only:
+    new_entry = {"path": repo_root, "include_only": include_only}
+    replaced = False
+    for idx, entry in enumerate(entries):
+        if isinstance(entry, dict) and os.path.normpath(entry.get("path", "")) == repo_root:
+            entries[idx] = new_entry
+            replaced = True
+            break
+    if not replaced:
+        entries.append(new_entry)
+
+data["entries"] = entries
+rules_json.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+
+# Remove any legacy symlinks under config/rules/ pointing into this repo.
+if rules_dir.is_dir():
+    repo_prefix = os.path.realpath(repo_root) + os.sep
+    for item in sorted(rules_dir.iterdir()):
+        if item.is_symlink() and os.path.realpath(item).startswith(repo_prefix):
+            print(f"  - Removing legacy symlink: {item}")
+            item.unlink()
+PY
+
+  echo "Done registering global skills and rules in $CONFIG_DIR."
   exit 0
 fi
 
