@@ -62,11 +62,11 @@ Before graduating a non-trivial PR from draft, run an independent adversarial re
 
 Verify every reported issue directly in source code before changing code, note where both models converged, and re-run affected tests after applying fixes.
 
-## 6. Draft Single-Commit PR Hygiene and Lease Release
+## 6. Commit Hygiene, Draft PR Creation, and Lease Release
 
-When the user approves committing and opening the PR:
+When the user approves committing and opening or updating the PR:
 
-1. **Squash to one commit** on the branch (unless maintaining intentionally stacked PRs), verify pre-push formatting passes cleanly, and run `gh auth status` before pushing over HTTPS so expired credentials do not hang on an interactive prompt.
+1. **Commit hygiene before vs. during review:** Before external review starts (including draft iterations), amend or squash to a single commit on the branch (unless maintaining intentionally stacked PRs) and push with `--force-with-lease` when updating an already-pushed pre-review branch. Once external review has started, add a new commit for each round of review feedback instead of amending previously reviewed commits or force-pushing so GitHub preserves inline review comments and per-round diffs. While addressing a round locally before pushing, iterate on and amend that single new unpushed commit so all responses for the round land together cleanly. Verify pre-push formatting passes cleanly and run `gh auth status` before pushing over HTTPS so expired credentials do not hang on an interactive prompt.
 2. **Check base-commit age (read-only):** For `flutter/flutter` PRs, verify that the branch's base commit (`git show -s --format=%ci "$(git merge-base upstream/master HEAD)"`, or `gh api "repos/flutter/flutter/commits/$(gh pr view <PR> -R flutter/flutter --json baseRefOid -q .baseRefOid)" --jq .commit.author.date` for an open PR) is within the 7-day `@auto-submit` limit before opening, promoting from draft, or landing, so any needed merge or rebase happens before review approvals would be dismissed.
 3. **Open as a draft PR without triggering full CI:** Run `gh pr create --draft` so the user can inspect the diff in GitHub UI and iterate without burning LUCI CI capacity. Never apply the `CICD` or `autosubmit` labels automatically; treat both as requiring explicit human confirmation (or manual action). When promoting a draft PR to ready (`gh pr ready`) or observing `Awaiting CICD label` queued on a ready PR, note that `flutter-dashboard[bot]` does not auto-add `CICD` on draft promotion (and `Tree_analyze` / `Mac_arm64_verify_binaries` may need a rerun if `Wait for Engine Build` timed out after 130 minutes) and ask whether to apply `CICD`.
 4. **Write a self-contained public PR description:** Explain the symptom, root cause, fix, and test verification clearly for external reviewers. Keep private or internal-only tracking details out of the PR text, and only check PR template boxes that actually apply.
