@@ -83,8 +83,12 @@ Future<void> main(List<String> args) async {
       Platform.environment['AGENT_NOTIFY_CMD'];
 
   final workspaceArg = _getOption(wrapperArgs, '--workspace');
+  final envParentDir = Platform.environment['FLUTTER_WORKTREES_DIR'];
   final parentDirPath =
       _getOption(wrapperArgs, '--parent-dir') ??
+      (envParentDir != null && envParentDir.isNotEmpty
+          ? envParentDir
+          : null) ??
       await _detectParentDir(workspaceArg);
   final currentWorktreePath = await _resolveTargetWorktree(
     workspaceArg,
@@ -794,7 +798,7 @@ Future<List<WorktreeState>> _scanWorktrees(
 
   for (final dir in dirs) {
     final name = baseName(dir.path);
-    if (name == 'andywolff_skills' || name.startsWith('.')) continue;
+    if (name.startsWith('.')) continue;
     final gitDir = await _resolveGitDir(dir.path);
     if (gitDir == null) continue;
     // Only include Flutter repo worktrees.
@@ -1079,9 +1083,11 @@ void _ensureWorktreeGclient(String worktreePath, {required bool dryRun}) {
   }
 
   final home = Platform.environment['HOME'];
+  final envDepotTools = Platform.environment['DEPOT_TOOLS_DIR'];
   final depotToolsCandidates = <String>[
-    if (home != null && home.isNotEmpty) '$home/Projects/depot_tools',
+    if (envDepotTools != null && envDepotTools.isNotEmpty) envDepotTools,
     if (home != null && home.isNotEmpty) '$home/depot_tools',
+    if (home != null && home.isNotEmpty) '$home/Projects/depot_tools',
   ];
   String? extraDepotTools;
   for (final dir in depotToolsCandidates) {
@@ -1187,25 +1193,22 @@ Future<String?> _resolveBranch(String worktreePath) async {
 }
 
 Future<String> _detectParentDir(String? workspaceArg) async {
-  if (workspaceArg != null &&
-      workspaceArg.contains('/') &&
-      safeExists(Directory(workspaceArg))) {
-    return Directory(workspaceArg).parent.path;
-  }
+  String? topPath;
   final gitTop = await _runSystemCmd('git', <String>[
     'rev-parse',
     '--show-toplevel',
   ]);
   if (gitTop != null && gitTop.exitCode == 0) {
-    final topPath = (gitTop.stdout as String).trim();
-    if (topPath.isNotEmpty) {
-      return Directory(topPath).parent.path;
-    }
+    topPath = (gitTop.stdout as String).trim();
   }
   final resolvedScript = File(Platform.script.toFilePath())
       .resolveSymbolicLinksSync();
-  // <parent>/andywolff_skills/.agents/skills/flutter-engine-build/scripts/engine_build.dart
-  return File(resolvedScript).parent.parent.parent.parent.parent.parent.path;
+  return resolveParentDir(
+    workspaceArg: workspaceArg,
+    gitTopLevel: topPath,
+    currentDir: Directory.current,
+    resolvedScriptPath: resolvedScript,
+  );
 }
 
 Future<double> _getFreeGiB(String path) async {
@@ -1298,8 +1301,8 @@ void _printUsage() {
   stdout.writeln('Options:');
   stdout.writeln('  --json                      With --status, output machine-readable JSON.');
   stdout.writeln('  --workspace <name|path>     Target Flutter worktree (defaults to git toplevel of cwd).');
-  stdout.writeln('  --parent-dir <path>         Parent directory containing sibling worktrees.');
-  stdout.writeln('  --session-id <id>           Current agent session ID for lease tracking.');
+  stdout.writeln('  --parent-dir <path>         Parent directory containing sibling worktrees (overrides FLUTTER_WORKTREES_DIR).');
+  stdout.writeln('  --session-id <id>           Current agent session ID for lease tracking (overrides AGENT_SESSION_ID).');
   stdout.writeln('  --notify-cmd <cmd>          Optional notifier command (overrides AGENT_NOTIFY_CMD).');
   stdout.writeln('  --min-free-gb <n>           Free disk floor in GiB (default: $_defaultMinFreeGiB).');
   stdout.writeln('  --headroom-gb <n>           Additional headroom GiB before build/sync (default: 10 build / 25 sync).');

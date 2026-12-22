@@ -8,9 +8,15 @@ description: >-
 
 # Flutter Disk Cleanup
 
-Use this skill to diagnose disk exhaustion and safely reclaim space across
-parallel Flutter worktrees, local engine output directories, framework test
-builds, and developer tool caches.
+Use this skill for interactive disk audits and reclaiming space across parallel
+Flutter worktrees, local engine output directories, framework test builds, and
+developer tool caches. For automated build-time free-space enforcement,
+worktree leasing, and in-place `gclient` dehydration, use
+[flutter-engine-build](../flutter-engine-build/SKILL.md).
+
+In the commands below, `{skill_dir}` refers to the directory containing this
+`SKILL.md`. If your Flutter worktrees live outside the current directory, pass
+`--parent-dir <dir>` or set `FLUTTER_WORKTREES_DIR`.
 
 ## 1. Run a Read-Only Disk Audit
 
@@ -18,18 +24,14 @@ Execute `audit_disk.dart` with no cleanup flags to generate a categorized report
 of reclaimable disk usage across sibling workspaces and global caches:
 
 ```sh
-# From central skills repository:
-dart .agents/skills/flutter-disk-cleanup/scripts/audit_disk.dart
-
-# Or from a target Flutter worktree:
-dart .agents/skills/personal-flutter-disk-cleanup/scripts/audit_disk.dart
+dart {skill_dir}/scripts/audit_disk.dart
 ```
 
 The script automatically:
 - Reports free and used capacity on `/System/Volumes/Data` (macOS) or the
   filesystem backing the workspace directory (Linux).
 - Measures `engine/src/out/*` targets across all sibling workspaces and flags
-  snapshot copies (`[SNAPSHOT]`) and active Jetski agent workspaces
+  snapshot copies (`[SNAPSHOT]`) and active agent sessions or leases
   (`[ACTIVE SESSION]`).
 - Totals `build/` directories (>= 10 MiB) inside `dev/integration_tests`,
   `dev/benchmarks`, and `examples`.
@@ -50,36 +52,30 @@ directories, unless the user explicitly requested deletion.
 > [!IMPORTANT]
 > **Active Session Protection:**
 > By default, `audit_disk.dart` skips cleaning `engine/src/out` and framework
-> `build/` directories in workspaces that have an active Jetski agent session
-> locked. Only pass `--include-active` if the user explicitly wants to clean an
-> active workspace.
+> `build/` directories in workspaces that have an active agent session or
+> `<gitdir>/agent_session.json` lease. Only pass `--include-active` if the user
+> explicitly wants to clean an active workspace.
 
 ### Targeted Cleanup Flags
 
 ```sh
 # Remove only engine snapshot variants (*_baseline, *_patched):
-dart .agents/skills/personal-flutter-disk-cleanup/scripts/audit_disk.dart \
-  --clean-snapshots
+dart {skill_dir}/scripts/audit_disk.dart --clean-snapshots
 
 # Remove engine/src/out/* builds across inactive workspaces:
-dart .agents/skills/personal-flutter-disk-cleanup/scripts/audit_disk.dart \
-  --clean-engine-out
+dart {skill_dir}/scripts/audit_disk.dart --clean-engine-out
 
 # Scope cleanup to a single named workspace:
-dart .agents/skills/personal-flutter-disk-cleanup/scripts/audit_disk.dart \
-  --workspace sqfix --clean-engine-out
+dart {skill_dir}/scripts/audit_disk.dart --workspace my-branch --clean-engine-out
 
 # Remove dev/integration_tests, dev/benchmarks, and examples build/ folders:
-dart .agents/skills/personal-flutter-disk-cleanup/scripts/audit_disk.dart \
-  --clean-framework-builds
+dart {skill_dir}/scripts/audit_disk.dart --clean-framework-builds
 
 # Clear regenerable IDE/Xcode/Dart caches (vscode-cpptools, DeviceSupport, etc.):
-dart .agents/skills/personal-flutter-disk-cleanup/scripts/audit_disk.dart \
-  --clean-caches
+dart {skill_dir}/scripts/audit_disk.dart --clean-caches
 
 # Clear ~/.gradle/caches and ~/.gradle/wrapper (requires network to re-fetch):
-dart .agents/skills/personal-flutter-disk-cleanup/scripts/audit_disk.dart \
-  --clean-gradle
+dart {skill_dir}/scripts/audit_disk.dart --clean-gradle
 ```
 
 ---
@@ -89,8 +85,4 @@ dart .agents/skills/personal-flutter-disk-cleanup/scripts/audit_disk.dart \
 Clearing `engine/src/out` leaves the ~26 GB synced `engine/src` tree on disk.
 If a worktree's PR has already landed and is no longer needed, retire the entire
 worktree using the [git-worktree-management](../git-worktree-management/SKILL.md)
-skill:
-
-```sh
-dart .agents/skills/personal-git-worktree-management/scripts/check_worktrees.dart
-```
+skill.

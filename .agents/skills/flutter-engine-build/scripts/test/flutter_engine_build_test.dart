@@ -614,5 +614,296 @@ entries = {
     }
   });
 
+  await asyncTest(
+    'engine_build.dart resolves parent dir via FLUTTER_WORKTREES_DIR and cwd',
+    () async {
+      final tmp = Directory.systemTemp.createTempSync('engine_parent_dir_');
+      try {
+        final parent = Directory('${tmp.path}/worktrees')..createSync();
+        final wt = Directory('${parent.path}/flutter-a')..createSync();
+        Directory('${wt.path}/engine/src/flutter').createSync(recursive: true);
+        Process.runSync('git', <String>['init', '-q', wt.path]);
+
+        final scriptDir = File(Platform.script.toFilePath()).parent.parent.path;
+        final engineBuildScript = '$scriptDir/engine_build.dart';
+
+        // 1. FLUTTER_WORKTREES_DIR overrides script-relative fallback.
+        final env = Map<String, String>.from(Platform.environment);
+        env['FLUTTER_WORKTREES_DIR'] = parent.path;
+        final envRes = await Process.run(
+          Platform.resolvedExecutable,
+          <String>[engineBuildScript, '--status', '--json'],
+          workingDirectory: tmp.path,
+          environment: env,
+        );
+        _expect(
+          envRes.exitCode == 0,
+          'status with FLUTTER_WORKTREES_DIR succeeded (stderr=${envRes.stderr})',
+        );
+        final envJson = jsonDecode(envRes.stdout as String) as Map<String, dynamic>;
+        final envNames = (envJson['worktrees'] as List)
+            .map((e) => (e as Map<String, dynamic>)['name'])
+            .toList();
+        _expect(
+          envNames.contains('flutter-a'),
+          'FLUTTER_WORKTREES_DIR discovered flutter-a (got $envNames)',
+        );
+
+        // 2. Running from a parent springboard cwd discovers sibling worktrees.
+        final cleanEnv = Map<String, String>.from(Platform.environment)
+          ..remove('FLUTTER_WORKTREES_DIR');
+        final cwdRes = await Process.run(
+          Platform.resolvedExecutable,
+          <String>[engineBuildScript, '--status', '--json'],
+          workingDirectory: parent.path,
+          environment: cleanEnv,
+        );
+        _expect(
+          cwdRes.exitCode == 0,
+          'status from springboard cwd succeeded (stderr=${cwdRes.stderr})',
+        );
+        final cwdJson = jsonDecode(cwdRes.stdout as String) as Map<String, dynamic>;
+        final cwdNames = (cwdJson['worktrees'] as List)
+            .map((e) => (e as Map<String, dynamic>)['name'])
+            .toList();
+        _expect(
+          cwdNames.contains('flutter-a'),
+          'springboard cwd discovered flutter-a (got $cwdNames)',
+        );
+      } finally {
+        tmp.deleteSync(recursive: true);
+      }
+    },
+  );
+
+  test('resolveParentDir ignores unrelated non-Flutter git repo toplevels', () {
+    final tmp = Directory.systemTemp.createTempSync('resolve_parent_dir_');
+    try {
+      final unrelatedParent = Directory('${tmp.path}/unrelated_parent')
+        ..createSync();
+      final unrelatedRepo = Directory('${unrelatedParent.path}/my_skills_repo')
+        ..createSync();
+      final fallbackParent = Directory('${tmp.path}/fallback_parent')
+        ..createSync();
+      final fakeScript =
+          '${fallbackParent.path}/repo/.agents/skills/flutter-engine-build/scripts/engine_build.dart';
+
+      final resolved = resolveParentDir(
+        gitTopLevel: unrelatedRepo.path,
+        currentDir: unrelatedRepo,
+        resolvedScriptPath: fakeScript,
+      );
+      _expect(
+        resolved == fallbackParent.path,
+        'non-Flutter git repo must not hijack parent dir (got $resolved)',
+      );
+
+      // When gitTopLevel IS a Flutter worktree, its parent must win.
+      final flutterParent = Directory('${tmp.path}/flutter_parent')
+        ..createSync();
+      final flutterWt = Directory('${flutterParent.path}/flutter-main')
+        ..createSync();
+      Directory('${flutterWt.path}/engine/src/flutter')
+          .createSync(recursive: true);
+      final resolvedFromWt = resolveParentDir(
+        gitTopLevel: flutterWt.path,
+        currentDir: flutterWt,
+        resolvedScriptPath: fakeScript,
+      );
+      _expect(
+        resolvedFromWt == flutterParent.path,
+        'Flutter worktree git toplevel must resolve to its parent (got $resolvedFromWt)',
+      );
+    } finally {
+      tmp.deleteSync(recursive: true);
+    }
+  });
+
+  await asyncTest(
+    'engine_build.dart --dehydrate removes only untracked gclient deps and out/',
+    () async {
+      final tmp = Directory.systemTemp.createTempSync('engine_dehydrate_');
+      try {
+        final parent = Directory('${tmp.path}/worktrees')..createSync();
+        final wt = Directory('${parent.path}/flutter-dehydrate')..createSync();
+        Directory('${wt.path}/engine/src/flutter').createSync(recursive: true);
+        Process.runSync('git', <String>['init', '-q', wt.path]);
+        Process.runSync('git', <String>[
+          '-C',
+          wt.path,
+          'config',
+          'user.email',
+          'test@example.com',
+        ]);
+        Process.runSync('git', <String>[
+          '-C',
+          wt.path,
+          'config',
+          'user.name',
+          'Test User',
+        ]);
+
+        // Tracked file and uncommitted user file.
+        final trackedFile = File('${wt.path}/engine/src/flutter/tracked.txt')
+          ..writeAsStringSync('tracked\n');
+        Process.runSync('git', <String>[
+          '-C',
+          wt.path,
+          'add',
+          'engine/src/flutter/tracked.txt',
+        ]);
+        Process.runSync('git', <String>[
+          '-C',
+          wt.path,
+          'commit',
+          '-q',
+          '-m',
+          'init',
+        ]);
+        trackedFile.writeAsStringSync('tracked-dirty-edit\n');
+        final untrackedUserFile = File('${wt.path}/untracked_notes.txt')
+          ..writeAsStringSync('keep me\n');
+        final gclientFile = File('${wt.path}/.gclient')
+          ..writeAsStringSync('solutions = [{"name": "."}]\n');
+
+        // Untracked gclient dependency and build output (should be removed).
+        File('${wt.path}/.gclient_entries').writeAsStringSync('''
+entries = {
+  'engine/src/third_party/skia': 'https://example.invalid/skia.git',
+  'engine/src/flutter': 'https://example.invalid/flutter.git',
+}
+''');
+        final skiaDep = Directory('${wt.path}/engine/src/third_party/skia')
+          ..createSync(recursive: true);
+        File('${skiaDep.path}/dep.cc').writeAsStringSync('int x = 1;\n');
+        final outDir = Directory('${wt.path}/engine/src/out/host_debug_unopt')
+          ..createSync(recursive: true);
+        File('${outDir.path}/artifact.bin').writeAsStringSync('0123456789');
+
+        final scriptDir = File(Platform.script.toFilePath()).parent.parent.path;
+        final engineBuildScript = '$scriptDir/engine_build.dart';
+
+        final res = await Process.run(
+          Platform.resolvedExecutable,
+          <String>[
+            engineBuildScript,
+            '--dehydrate',
+            '--workspace',
+            wt.path,
+            '--parent-dir',
+            parent.path,
+            '--session-id',
+            'dehydrate-owner',
+          ],
+        );
+        _expect(
+          res.exitCode == 0,
+          '--dehydrate succeeded (stderr=${res.stderr})',
+        );
+        _expect(!skiaDep.existsSync(), 'untracked gclient dep was removed');
+        _expect(
+          !Directory('${wt.path}/engine/src/out').existsSync(),
+          'engine/src/out was removed',
+        );
+        _expect(gclientFile.existsSync(), '.gclient must be preserved');
+        _expect(
+          trackedFile.existsSync() &&
+              trackedFile.readAsStringSync() == 'tracked-dirty-edit\n',
+          'tracked file and uncommitted edit must be preserved',
+        );
+        _expect(
+          untrackedUserFile.existsSync(),
+          'untracked user file outside .gclient_entries must be preserved',
+        );
+        final evictionState = File('${wt.path}/.git/eviction_state.json');
+        _expect(
+          evictionState.existsSync(),
+          'eviction_state.json was recorded',
+        );
+      } finally {
+        tmp.deleteSync(recursive: true);
+      }
+    },
+  );
+
+  await asyncTest(
+    'audit_disk.dart --clean-engine-out respects active leases and FLUTTER_WORKTREES_DIR',
+    () async {
+      final tmp = Directory.systemTemp.createTempSync('audit_disk_lease_');
+      try {
+        final fakeHome = Directory('${tmp.path}/home')..createSync();
+        final parent = Directory('${tmp.path}/worktrees')..createSync();
+
+        final activeWt = Directory('${parent.path}/flutter-active')
+          ..createSync();
+        Directory('${activeWt.path}/engine/src/flutter')
+            .createSync(recursive: true);
+        Process.runSync('git', <String>['init', '-q', activeWt.path]);
+        final activeOut =
+            Directory('${activeWt.path}/engine/src/out/host_debug_unopt')
+              ..createSync(recursive: true);
+        File('${activeOut.path}/build.ninja').writeAsStringSync('rule cc\n');
+        File('${activeWt.path}/.git/agent_session.json').writeAsStringSync(
+          jsonEncode(<String, dynamic>{
+            'sessionId': 'active-session-1',
+            'state': 'busy',
+            'lastHeartbeat': DateTime.now().toUtc().toIso8601String(),
+          }),
+        );
+
+        final releasedWt = Directory('${parent.path}/flutter-released')
+          ..createSync();
+        Directory('${releasedWt.path}/engine/src/flutter')
+            .createSync(recursive: true);
+        Process.runSync('git', <String>['init', '-q', releasedWt.path]);
+        final releasedOut =
+            Directory('${releasedWt.path}/engine/src/out/host_debug_unopt')
+              ..createSync(recursive: true);
+        File('${releasedOut.path}/build.ninja').writeAsStringSync('rule cc\n');
+        File('${releasedWt.path}/.git/agent_session.json').writeAsStringSync(
+          jsonEncode(<String, dynamic>{
+            'sessionId': 'released-session-1',
+            'state': 'released',
+            'lastHeartbeat': DateTime.now().toUtc().toIso8601String(),
+          }),
+        );
+
+        final skillsRoot = File(Platform.script.toFilePath())
+            .parent
+            .parent
+            .parent
+            .parent
+            .path;
+        final auditDiskScript =
+            '$skillsRoot/flutter-disk-cleanup/scripts/audit_disk.dart';
+
+        final env = Map<String, String>.from(Platform.environment);
+        env['HOME'] = fakeHome.path;
+        env['FLUTTER_WORKTREES_DIR'] = parent.path;
+
+        final res = await Process.run(
+          Platform.resolvedExecutable,
+          <String>[auditDiskScript, '--clean-engine-out'],
+          workingDirectory: tmp.path,
+          environment: env,
+        );
+        _expect(
+          res.exitCode == 0,
+          'audit_disk.dart --clean-engine-out succeeded (stderr=${res.stderr})',
+        );
+        _expect(
+          activeOut.existsSync(),
+          'active leased worktree engine/src/out must NOT be deleted',
+        );
+        _expect(
+          !releasedOut.existsSync(),
+          'released worktree engine/src/out should be deleted',
+        );
+      } finally {
+        tmp.deleteSync(recursive: true);
+      }
+    },
+  );
+
   stdout.writeln('All $passed tests passed!');
 }

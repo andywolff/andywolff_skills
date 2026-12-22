@@ -183,3 +183,42 @@ bool safeExists(FileSystemEntity entity) {
     return false;
   }
 }
+
+/// Resolves the parent directory containing sibling Flutter worktrees.
+///
+/// Precedence:
+/// 1. Parent of [workspaceArg] when it is an explicit existing path.
+/// 2. Parent of [gitTopLevel] only when [gitTopLevel] is itself a Flutter
+///    worktree (`engine/src/flutter` exists).
+/// 3. [currentDir] when it directly contains at least one Flutter worktree.
+/// 4. Six directories above [resolvedScriptPath] (classic sibling-clone layout).
+String resolveParentDir({
+  String? workspaceArg,
+  String? gitTopLevel,
+  required Directory currentDir,
+  required String resolvedScriptPath,
+}) {
+  if (workspaceArg != null &&
+      workspaceArg.contains('/') &&
+      safeExists(Directory(workspaceArg))) {
+    return Directory(workspaceArg).parent.path;
+  }
+  if (gitTopLevel != null &&
+      gitTopLevel.isNotEmpty &&
+      safeExists(Directory('$gitTopLevel/engine/src/flutter'))) {
+    return Directory(gitTopLevel).parent.path;
+  }
+  try {
+    if (currentDir.existsSync()) {
+      for (final entity in currentDir.listSync(followLinks: false)) {
+        if (entity is Directory &&
+            safeExists(Directory('${entity.path}/engine/src/flutter'))) {
+          return currentDir.path;
+        }
+      }
+    }
+  } catch (_) {}
+  return File(
+    resolvedScriptPath,
+  ).parent.parent.parent.parent.parent.parent.path;
+}
