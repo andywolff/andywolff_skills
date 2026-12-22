@@ -1,6 +1,6 @@
 #!/usr/bin/env dart
-// Pure-Dart CLI for Perfetto GPU timing and render-stage profiling of Flutter
-// Impeller workloads on Android.
+// Pure-Dart CLI for GPU timing and render-stage profiling of Flutter Impeller
+// workloads across Android/Linux (Perfetto) and macOS/iOS (xcrun xctrace).
 //
 // Zero external dependencies (dart:convert, dart:io, dart:math only).
 
@@ -8,6 +8,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'android_adb.dart' as adb;
+import 'apple_xctrace.dart' as apple_xctrace;
 import 'linux_perfetto.dart' as linux_perfetto;
 import 'perfetto_config.dart';
 import 'trace_summary.dart';
@@ -36,15 +37,17 @@ void _printUsage() {
 Usage: dart profile_gpu.dart <command> [options]
 
 Commands:
-  check [--platform android|linux] [--serial <adb-serial>]
-        [--perfetto-bin <path>] [--trace-processor <path>] [--json-out <file>]
-  capture --output <file.pftrace> [--platform android|linux]
-          [--serial <adb-serial>] [--package <pkg>] [--process <name>]
-          [--duration <sec>] [--buffer-kb <kb>] [--perfetto-bin <path>]
-          [--gpu-counters | --no-gpu-counters] [--ftrace]
-          [--atrace-categories <a,b,c>] [--config-out <file.pbtx>]
-          [--json-out <file>]
-  summarize <trace.pftrace> [--package <pkg>] [--process <name>]
+  check [--platform android|linux|macos|ios] [--serial <adb-serial>]
+        [--device <udid-or-name>] [--perfetto-bin <path>]
+        [--trace-processor <path>] [--json-out <file>]
+  capture --output <file.pftrace|dir.trace> [--platform android|linux|macos|ios]
+          [--serial <adb-serial>] [--device <udid-or-name>] [--package <pkg>]
+          [--process <name>] [--attach <pid-or-name>] [--launch <app>]
+          [--template <name>] [--duration <sec>] [--buffer-kb <kb>]
+          [--perfetto-bin <path>] [--gpu-counters | --no-gpu-counters]
+          [--ftrace] [--atrace-categories <a,b,c>] [--config-out <file.pbtx>]
+          [--json-out <file>] [-- <launch-args...>]
+  summarize <trace.pftrace|capture.trace> [--package <pkg>] [--process <name>]
             [--trace-processor <path>] [--top-slowest <n>] [--json-out <file>]
   diff <baseline> <candidate> [--package <pkg>] [--process <name>]
        [--trace-processor <path>] [--json-out <file>]
@@ -397,6 +400,12 @@ Future<Map<String, dynamic>> _loadOrSummarize({
   String? packageFilter,
   String? explicitTraceProcessor,
 }) async {
+  if (apple_xctrace.isXctraceBundlePath(inputPath)) {
+    return apple_xctrace.summarizeXctrace(
+      tracePath: inputPath,
+      processFilter: packageFilter,
+    );
+  }
   final file = File(inputPath);
   if (!file.existsSync()) {
     throw StateError('Input file not found: $inputPath');
@@ -457,16 +466,22 @@ Future<int> _run(List<String> args) async {
   }
 }
 
-PerfettoPlatform _parsePlatform(String? raw) {
+enum _TargetPlatform { android, linux, macos, ios }
+
+_TargetPlatform _parsePlatform(String? raw) {
   final value = (raw ?? 'android').trim().toLowerCase();
   switch (value) {
     case 'android':
-      return PerfettoPlatform.android;
+      return _TargetPlatform.android;
     case 'linux':
-      return PerfettoPlatform.linux;
+      return _TargetPlatform.linux;
+    case 'macos':
+      return _TargetPlatform.macos;
+    case 'ios':
+      return _TargetPlatform.ios;
     default:
       throw _UsageException(
-        'Unsupported --platform "$raw" (expected "android" or "linux").',
+        'Unsupported --platform "$raw" (expected "android", "linux", "macos", or "ios").',
       );
   }
 }
@@ -477,6 +492,7 @@ Future<int> _handleCheck(List<String> args) async {
     valueOptions: const <String>{
       'platform',
       'serial',
+      'device',
       'perfetto-bin',
       'trace-processor',
       'json-out',
@@ -484,9 +500,19 @@ Future<int> _handleCheck(List<String> args) async {
   );
 
   final platform = _parsePlatform(parsed.options['platform']);
+
+  if (platform == _TargetPlatform.macos || platform == _TargetPlatform.ios) {
+    final result = await apple_xctrace.probeAppleXctrace(
+      platform: platform.name,
+      device: parsed.options['device'],
+    );
+    _emitJson(result, parsed.options['json-out']);
+    return result['ok'] == true ? 0 : 1;
+  }
+
   final tpPath = await resolveTraceProcessorPath(parsed.options['trace-processor']);
 
-  if (platform == PerfettoPlatform.linux) {
+  if (platform == _TargetPlatform.linux) {
     final perfettoBin = await linux_perfetto.resolveLinuxPerfettoPath(
       parsed.options['perfetto-bin'],
     );
@@ -604,6 +630,53 @@ Future<int> _handleCheck(List<String> args) async {
   return issues.isEmpty ? 0 : 1;
 }
 
+Future<int> _handleCaptureApple({
+  required _TargetPlatform platform,
+  required String outputPath,
+  required int duration,
+  required _ParsedArgs parsed,
+}) async {
+  if (!outputPath.trimRight().toLowerCase().endsWith('.trace')) {
+    throw _UsageException(
+      'Apple xctrace capture requires --output to end with .trace '
+      '(got "$outputPath").',
+    );
+  }
+  final template =
+      parsed.options['template'] ?? apple_xctrace.defaultMetalTemplate;
+  final launchTarget = parsed.options['launch'];
+  final attachTarget = parsed.options['attach'] ??
+      (launchTarget == null ? parsed.options['process'] : null);
+  if (attachTarget != null && launchTarget != null) {
+    throw _UsageException('Cannot combine --attach and --launch.');
+  }
+  final device = parsed.options['device'];
+  final byteSize = await apple_xctrace.captureXctrace(
+    outputPath: outputPath,
+    durationSeconds: duration,
+    template: template,
+    device: device,
+    attachTarget: attachTarget,
+    launchTarget: launchTarget,
+    launchArgs: parsed.positionals,
+  );
+
+  final result = <String, dynamic>{
+    'schema_version': 1,
+    'backend': 'xctrace',
+    'platform': platform.name,
+    'template': template,
+    'output_path': Directory(outputPath).absolute.path,
+    'byte_size': byteSize,
+    'duration_seconds': duration,
+    if (device != null && device.isNotEmpty) 'device': device,
+    if (attachTarget != null && attachTarget.isNotEmpty) 'attach': attachTarget,
+    if (launchTarget != null && launchTarget.isNotEmpty) 'launch': launchTarget,
+  };
+  _emitJson(result, parsed.options['json-out']);
+  return 0;
+}
+
 Future<int> _handleCapture(List<String> args) async {
   final parsed = _parseArgs(
     args,
@@ -611,8 +684,12 @@ Future<int> _handleCapture(List<String> args) async {
       'output',
       'platform',
       'serial',
+      'device',
       'package',
       'process',
+      'attach',
+      'launch',
+      'template',
       'duration',
       'buffer-kb',
       'perfetto-bin',
@@ -625,7 +702,7 @@ Future<int> _handleCapture(List<String> args) async {
 
   final outputPath = parsed.options['output'];
   if (outputPath == null || outputPath.isEmpty) {
-    throw _UsageException('capture requires --output <file.pftrace>');
+    throw _UsageException('capture requires --output <file.pftrace|dir.trace>');
   }
 
   final platform = _parsePlatform(parsed.options['platform']);
@@ -633,6 +710,16 @@ Future<int> _handleCapture(List<String> args) async {
   if (duration == null || duration <= 0) {
     throw _UsageException('--duration must be a positive integer');
   }
+
+  if (platform == _TargetPlatform.macos || platform == _TargetPlatform.ios) {
+    return _handleCaptureApple(
+      platform: platform,
+      outputPath: outputPath,
+      duration: duration,
+      parsed: parsed,
+    );
+  }
+
   final bufferKb = int.tryParse(parsed.options['buffer-kb'] ?? '65536');
   if (bufferKb == null || bufferKb < 1024) {
     throw _UsageException('--buffer-kb must be an integer >= 1024');
@@ -641,7 +728,7 @@ Future<int> _handleCapture(List<String> args) async {
   final enableGpuCounters = !parsed.flags.contains('no-gpu-counters');
   final targetName = parsed.options['package'] ?? parsed.options['process'];
 
-  if (platform == PerfettoPlatform.linux) {
+  if (platform == _TargetPlatform.linux) {
     final perfettoBin = await linux_perfetto.resolveLinuxPerfettoPath(
       parsed.options['perfetto-bin'],
     );
@@ -755,12 +842,27 @@ Future<int> _handleSummarize(List<String> args) async {
     },
   );
   if (parsed.positionals.length != 1) {
-    throw _UsageException('summarize requires exactly one <trace.pftrace> path');
+    throw _UsageException(
+      'summarize requires exactly one <trace.pftrace|capture.trace> path',
+    );
   }
 
   final topSlowest = int.tryParse(parsed.options['top-slowest'] ?? '10');
   if (topSlowest == null || topSlowest < 0) {
     throw _UsageException('--top-slowest must be a non-negative integer');
+  }
+
+  final inputPath = parsed.positionals.first;
+  final filter = parsed.options['package'] ?? parsed.options['process'];
+
+  if (apple_xctrace.isXctraceBundlePath(inputPath)) {
+    final summary = await apple_xctrace.summarizeXctrace(
+      tracePath: inputPath,
+      processFilter: filter,
+      topSlowestCount: topSlowest,
+    );
+    _emitJson(summary, parsed.options['json-out']);
+    return 0;
   }
 
   final tp = await resolveTraceProcessorPath(parsed.options['trace-processor']);
@@ -772,9 +874,9 @@ Future<int> _handleSummarize(List<String> args) async {
   }
 
   final summary = await _summarizeTrace(
-    tracePath: parsed.positionals.first,
+    tracePath: inputPath,
     traceProcessorPath: tp,
-    packageFilter: parsed.options['package'] ?? parsed.options['process'],
+    packageFilter: filter,
     topSlowestCount: topSlowest,
   );
   _emitJson(summary, parsed.options['json-out']);

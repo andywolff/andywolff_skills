@@ -158,6 +158,7 @@ List<List<String>> _parseCsvRecords(String input) {
 Map<String, dynamic> buildTraceSummary({
   required String tracePath,
   required double traceDurationMs,
+  String backend = 'perfetto',
   String? packageFilter,
   required List<Map<String, String>> gpuStageRows,
   required List<Map<String, String>> rasterSliceRows,
@@ -168,7 +169,7 @@ Map<String, dynamic> buildTraceSummary({
 }) {
   return <String, dynamic>{
     'schema_version': 1,
-    'backend': 'perfetto',
+    'backend': backend,
     'trace_path': tracePath,
     'trace_duration_ms': roundMs(traceDurationMs),
     if (packageFilter != null && packageFilter.isNotEmpty)
@@ -582,17 +583,22 @@ List<Map<String, dynamic>> _diffGpuCounters(
   return deltas;
 }
 
-/// Diffs two `schema_version: 1` Perfetto GPU timing summaries.
+/// Diffs two `schema_version: 1` GPU timing summaries.
 Map<String, dynamic> diffTraceSummaries(
   Map<String, dynamic> baseline,
   Map<String, dynamic> candidate,
 ) {
   final baseGpu = _asMap(baseline['gpu_render_stages']);
   final candGpu = _asMap(candidate['gpu_render_stages']);
+  final baseBackend = (baseline['backend'] as String?) ?? 'perfetto';
+  final candBackend = (candidate['backend'] as String?) ?? baseBackend;
+  final backend = baseBackend == candBackend
+      ? baseBackend
+      : '${baseBackend}_vs_$candBackend';
 
   return <String, dynamic>{
     'schema_version': 1,
-    'backend': 'perfetto',
+    'backend': backend,
     'baseline_trace': baseline['trace_path'],
     'candidate_trace': candidate['trace_path'],
     'raster_frame_deltas': _diffThreadFrames(
