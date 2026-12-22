@@ -87,8 +87,13 @@ Future<void> main(List<String> args) async {
       .map((s) => s.trim().toLowerCase())
       .where((s) => s.isNotEmpty)
       .toSet();
+  final envParentDir = Platform.environment['FLUTTER_WORKTREES_DIR'];
   final parentDirPath =
-      _getOption(args, '--parent-dir') ?? await _detectParentDir();
+      _getOption(args, '--parent-dir') ??
+      (envParentDir != null && envParentDir.isNotEmpty
+          ? envParentDir
+          : null) ??
+      await _detectParentDir();
 
   final items = <CleanupItem>[];
 
@@ -267,7 +272,7 @@ Future<void> main(List<String> args) async {
 
   if (!jsonMode && activeState.sessionDetectionUnavailable) {
     stdout.writeln(
-      'Note: Active Jetski session detection is unavailable (presence directory not accessible, e.g. inside a sandbox); re-run outside the sandbox to populate session badges.\n',
+      'Note: Optional agent presence detection is unavailable (presence directory not accessible, e.g. inside a sandbox); relying on worktree agent_session.json leases.\n',
     );
   }
 
@@ -411,7 +416,7 @@ void _printUsage() {
     '  --clean-gradle              Clear ~/.gradle/caches and ~/.gradle/wrapper.',
   );
   stdout.writeln(
-    '  --include-active            Allow cleaning workspaces that have an active Jetski session.',
+    '  --include-active            Allow cleaning workspaces that have an active agent session or lease.',
   );
 }
 
@@ -522,13 +527,20 @@ Future<String> _detectParentDir() async {
   final gitTop = await _runSystemCmd('git', ['rev-parse', '--show-toplevel']);
   if (gitTop != null && gitTop.exitCode == 0) {
     final topPath = (gitTop.stdout as String).trim();
-    if (topPath.isNotEmpty) {
+    if (topPath.isNotEmpty &&
+        _safeExists(Directory('$topPath/engine/src/flutter'))) {
       return Directory(topPath).parent.path;
+    }
+  }
+  final cwd = Directory.current;
+  for (final child in _safeListDirs(cwd)) {
+    if (_safeExists(Directory('${child.path}/engine/src/flutter'))) {
+      return cwd.path;
     }
   }
   final resolvedScript = File(Platform.script.toFilePath())
       .resolveSymbolicLinksSync();
-  // <parent>/andywolff_skills/.agents/skills/flutter-disk-cleanup/scripts/audit_disk.dart
+  // Fallback: <parent>/<skills-repo>/.agents/skills/flutter-disk-cleanup/scripts/audit_disk.dart
   return File(resolvedScript).parent.parent.parent.parent.parent.parent.path;
 }
 
@@ -642,7 +654,7 @@ Set<String> _inferWorktreesFromTranscript(
     final normalized = dir.path.replaceAll(RegExp(r'/+$'), '');
     if (normalized == parentDirPath) continue;
     final name = _baseName(normalized);
-    if (name.isEmpty || name == 'andywolff_skills') continue;
+    if (name.isEmpty) continue;
     candidates[name] = normalized;
   }
   if (candidates.isEmpty) return const {};

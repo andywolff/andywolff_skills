@@ -251,7 +251,7 @@ List<Directory> _findCandidateWorktrees(Map<String, dynamic> payload) {
       for (final entity in ws.listSync(followLinks: false)) {
         if (entity is! Directory) continue;
         final name = baseName(entity.path);
-        if (name.startsWith('.') || name == 'andywolff_skills') continue;
+        if (name.startsWith('.')) continue;
         final childStr = entity.path;
         final escapedName = RegExp.escape(name);
         final matched =

@@ -16,6 +16,18 @@ Use `engine_build.dart` as the single entry point for `et build`, `ninja`, and
 `gclient sync` so disk usage stays safely above the 40 GB free-space floor
 without disrupting an actively used worktree.
 
+In the commands below, `{skill_dir}` refers to the directory containing this
+`SKILL.md`. On a fresh clone, run `dart pub get` once inside `{skill_dir}/scripts`.
+
+> [!NOTE]
+> **Safety Contract:**
+> Dehydration removes only untracked `.gclient_entries` paths verified via
+> `git ls-files`, plus `engine/src/out`. It never deletes `.gclient`, local
+> commits, uncommitted edits, or any `HARD_ACTIVE` worktree. Preview evictions
+> at any time with `--dry-run`. Use `flutter-engine-build` for automated
+> build-time admission, leasing, and dehydration, and use `flutter-disk-cleanup`
+> for interactive audits and global IDE, Xcode, Dart, or Gradle cache cleanup.
+
 ## 1. Check Machine Status
 
 Inspect free space, worktree hydration state (`HYDRATED` vs `DEHYDRATED`),
@@ -23,18 +35,23 @@ session leases (`HARD_ACTIVE`, `SOFT_ACTIVE`, `RELEASED`, `INACTIVE`), and
 queued space waiters:
 
 ```sh
-dart .agents/skills/flutter-engine-build/scripts/engine_build.dart --status
+dart {skill_dir}/scripts/engine_build.dart --status
 
 # Machine-readable JSON output:
-dart .agents/skills/flutter-engine-build/scripts/engine_build.dart --status --json
+dart {skill_dir}/scripts/engine_build.dart --status --json
 ```
+
+If your Flutter worktrees live outside the current directory, pass
+`--parent-dir <dir>` or set `FLUTTER_WORKTREES_DIR`. You can also tune
+thresholds with `--min-free-gb <n>` (default `40`), `--idle-minutes <n>`
+(default `60`), `AGENT_SESSION_ID`, and `DEPOT_TOOLS_DIR`.
 
 ## 2. Run Engine Builds Through the Admission Gate
 
 Wrap `et build`, `ninja`, or `gclient sync` with `--`:
 
 ```sh
-dart .agents/skills/flutter-engine-build/scripts/engine_build.dart \
+dart {skill_dir}/scripts/engine_build.dart \
   --workspace my-branch \
   --session-id <session-id> \
   -- et build -c host_debug_unopt
@@ -72,7 +89,7 @@ your own worktree's lease so it stays cached while space is plentiful but become
 immediately evictable if another session needs space:
 
 ```sh
-dart .agents/skills/flutter-engine-build/scripts/engine_build.dart \
+dart {skill_dir}/scripts/engine_build.dart \
   --release --workspace my-branch --session-id <session-id> --notify-waiters
 ```
 
@@ -87,7 +104,7 @@ or report the blocking worktrees and session IDs to the user so they can decide
 which other session to wind down:
 
 ```sh
-dart .agents/skills/flutter-engine-build/scripts/engine_build.dart \
+dart {skill_dir}/scripts/engine_build.dart \
   --workspace my-branch \
   --session-id <session-id> \
   --wait --request-handoff \
@@ -104,31 +121,38 @@ To shrink your own worktree down to ~470 MB immediately while preserving its
 branch and uncommitted edits:
 
 ```sh
-dart .agents/skills/flutter-engine-build/scripts/engine_build.dart \
+dart {skill_dir}/scripts/engine_build.dart \
   --dehydrate --workspace my-branch --session-id <session-id>
 ```
 
-## 6. Automatic Session Tracking Hook (Compiled Dart)
+## 6. Optional: Automatic Session Tracking Hook and Standing Rule
 
-Compile [session_hook.dart](scripts/session_hook.dart) to a native binary once
-for ~10-20 ms hook execution:
+You can start safely with `engine_build.dart` alone. To add automatic session
+heartbeats, dehydration notices, and foreign-lease guardrails across agent
+turns, compile [session_hook.dart](scripts/session_hook.dart) to a native
+binary once (for ~10-20 ms hook execution):
 
 ```sh
+(cd {skill_dir}/scripts && dart pub get)
 mkdir -p ~/.cache/flutter_engine_build
 dart compile exe \
-  .agents/skills/flutter-engine-build/scripts/session_hook.dart \
+  {skill_dir}/scripts/session_hook.dart \
   -o ~/.cache/flutter_engine_build/session_hook
 ```
 
 Then merge [hooks.json.example](hooks.json.example) into your agent's
-`hooks.json` configuration. The hook runs on `PreInvocation` (surfacing
-dehydration notices without interfering with tool permissions), `PreToolUse`
-(blocking `--release`, `--dehydrate`, or destructive cleanup against worktrees
-actively leased by another session, and blocking raw `ninja`/`et build` on
-dehydrated worktrees), `PostToolUse` (stamping `<gitdir>/agent_session.json`
-without stealing foreign active leases or claiming on read-only commands), and
-`Stop` (flipping `busy` to `idle` and optionally notifying queued waiters via
-`AGENT_NOTIFY_CMD`).
+`hooks.json` configuration, replacing `~` with an absolute path and adjusting
+tool matcher names (`run_command`, `edit_file`, `write_file`) if your agent
+harness uses different names. Optionally register
+[flutter-engine-builds.md](../../../flutter-engine-builds.md) in your global
+`rules.json` so agents automatically wrap engine builds with `engine_build.dart`.
+The hook runs on `PreInvocation` (surfacing dehydration notices without
+interfering with tool permissions), `PreToolUse` (blocking `--release`,
+`--dehydrate`, or destructive cleanup against worktrees actively leased by
+another session, and blocking raw `ninja`/`et build` on dehydrated worktrees),
+`PostToolUse` (stamping `<gitdir>/agent_session.json` without stealing foreign
+active leases or claiming on read-only commands), and `Stop` (flipping `busy`
+to `idle` and optionally notifying queued waiters via `AGENT_NOTIFY_CMD`).
 
 ## 7. Verification
 
@@ -137,10 +161,10 @@ the unit test suite:
 
 ```sh
 # Dry-run eviction preview:
-dart .agents/skills/flutter-engine-build/scripts/engine_build.dart \
+dart {skill_dir}/scripts/engine_build.dart \
   --workspace my-branch --dry-run -- et build -c host_debug_unopt
 
 # Static analysis and unit tests:
-dart analyze .agents/skills/flutter-engine-build/scripts/
-dart .agents/skills/flutter-engine-build/scripts/test/flutter_engine_build_test.dart
+dart --suppress-analytics analyze {skill_dir}/scripts/
+dart {skill_dir}/scripts/test/flutter_engine_build_test.dart
 ```
