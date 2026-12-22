@@ -313,14 +313,14 @@ Time Profiler
 
   final devices = parseXctraceDevices('''
 == Devices ==
-awolff-mac (A078F4B5-650A-5452-9AA2-20DEB50FA26E)
-Andy's iPhone (18.4) (00008120-001234567890001E)
+dev-mac (00000000-0000-0000-0000-000000000001)
+Test iPhone (18.4) (00008120-001234567890001E)
 
 == Simulators ==
 iPhone 16 Pro Simulator (18.4) (BE023464-BEEB-4B5C-9CC6-26F955165FFD)
 ''');
   _expect(devices.length == 3, 'expected 3 devices, got ${devices.length}');
-  _expect(devices[0]['name'] == 'awolff-mac', 'unexpected host Mac name');
+  _expect(devices[0]['name'] == 'dev-mac', 'unexpected host Mac name');
   _expect(devices[0]['is_simulator'] == false, 'host Mac should not be simulator');
   _expect(devices[1]['os_version'] == '18.4', 'expected iPhone OS version 18.4');
   _expect(devices[1]['is_simulator'] == false, 'iPhone should not be simulator');

@@ -126,7 +126,7 @@ dart {skill_dir}/scripts/frame_debug.dart diff \
   --json-out /tmp/frame_diff.json
 ```
 
-Pair dumped pass PNGs with the `pixel-diff-images` skill (`dart .agents/skills/pixel-diff-images/scripts/diff_images.dart`) to compute exact channel deltas and visual diff heatmaps for specific regions of interest.
+Pair dumped pass PNGs with the [pixel-diff-images](../pixel-diff-images/SKILL.md) skill (`dart {skill_dir}/../pixel-diff-images/scripts/diff_images.dart`) to compute exact channel deltas and visual diff heatmaps for specific regions of interest.
 
 ## 5. Verification, Cleanup, and Schema Reference
 
