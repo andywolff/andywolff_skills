@@ -1,25 +1,26 @@
 ---
 name: profile-impeller-gpu
 description: >-
-  Captures, summarizes, and diffs Perfetto GPU traces for Flutter Impeller
-  workloads across Android devices and Linux hosts using a zero-dependency
-  pure-Dart CLI and Perfetto Trace Processor SQL. Use when diagnosing frame
-  pacing regressions, expensive GPU render stages (binning, render, blit,
-  resolve), GPU hardware counter trends, or Flutter 1.raster CPU frame
-  durations. Don't use for single-frame RenderDoc pixel or shader debugging
-  (use debug-impeller-frames), pixel diffing PNGs (use pixel-diff-images), or
-  memory footprint sampling (use measure-process-footprint).
+  Captures, summarizes, and diffs GPU timing traces for Flutter Impeller
+  workloads across Android and Linux (Perfetto) and macOS/iOS (xcrun xctrace
+  Metal System Trace) using a zero-dependency pure-Dart CLI. Use when
+  diagnosing frame pacing regressions, expensive GPU render stages (binning,
+  render, blit, resolve), GPU hardware counter trends, or Flutter 1.raster CPU
+  frame durations. Don't use for single-frame RenderDoc or Metal debugger pixel
+  or shader inspection (use debug-impeller-frames), pixel diffing PNGs (use
+  pixel-diff-images), or memory footprint sampling (use
+  measure-process-footprint).
 ---
 
-# Profile Impeller GPU Timing (Perfetto)
+# Profile Impeller GPU Timing (Perfetto & Metal System Trace)
 
-Capture Android or Linux Perfetto traces with GPU render stages, GPU hardware counters, and Flutter `1.raster` slices enabled, query them through Perfetto Trace Processor SQL, emit a normalized `schema_version: 1` JSON timing summary, and diff two traces before and after an engine change.
+Capture GPU traces on Android or Linux (via Perfetto `.pftrace`) or macOS and iOS (via `xcrun xctrace` "Metal System Trace" `.trace`), normalize them into a canonical `schema_version: 1` JSON timing summary, and diff two traces before and after an engine change.
 
 In the commands below, `{skill_dir}` refers to the directory containing this `SKILL.md`.
 
 ## 1. Prerequisites and Environment Check
 
-Verify `adb` (Android), `tracebox` or `perfetto` (Linux), and `trace_processor_shell` availability:
+Verify `adb` (Android), `tracebox` or `perfetto` (Linux), `trace_processor_shell` (Perfetto), or `xcrun xctrace` and the `Metal System Trace` template (macOS/iOS):
 
 ```bash
 # Android (default):
@@ -27,6 +28,12 @@ dart {skill_dir}/scripts/profile_gpu.dart check
 
 # Linux local host:
 dart {skill_dir}/scripts/profile_gpu.dart check --platform linux
+
+# macOS host (Metal System Trace):
+dart {skill_dir}/scripts/profile_gpu.dart check --platform macos
+
+# iOS device / simulator (Metal System Trace):
+dart {skill_dir}/scripts/profile_gpu.dart check --platform ios
 ```
 
 `profile_gpu.dart` searches `TRACE_PROCESSOR_SHELL` / `PERFETTO_BIN`, `PATH`, `~/.local/share/perfetto/`, `~/.local/bin/`, and `~/bin/` for `trace_processor_shell` / `trace_processor` and `tracebox` / `perfetto`. If missing on Linux or macOS, download the standalone Perfetto binaries:
@@ -38,9 +45,37 @@ curl -fsSL https://get.perfetto.dev/tracebox -o ~/.local/share/perfetto/tracebox
 chmod +x ~/.local/share/perfetto/trace_processor ~/.local/share/perfetto/tracebox
 ```
 
-## 2. Capture a Perfetto GPU Trace (Android or Linux)
+## 2. Capture a GPU Trace (Android, Linux, macOS, or iOS)
 
 Always use **profile** or **release** builds (never debug builds) when measuring GPU or raster timing regressions, and watch `gpufreq` in `gpu_counters` when diffing two runs so DVFS or thermal throttling is not mistaken for an engine regression.
+
+### macOS & iOS (`xcrun xctrace` Metal System Trace)
+
+Record a `.trace` bundle using Apple's `Metal System Trace` template. Target a running Flutter Impeller app with `--attach <pid-or-name>`, launch one with `--launch <app>`, or omit both to record `--all-processes`:
+
+```bash
+# macOS (attach to running app by name or PID):
+dart {skill_dir}/scripts/profile_gpu.dart capture \
+  --platform macos \
+  --attach my_flutter_app \
+  --duration 5 \
+  --output /tmp/impeller_macos_before.trace
+
+# iOS (connected physical device or simulator):
+dart {skill_dir}/scripts/profile_gpu.dart capture \
+  --platform ios \
+  --device <udid-or-name> \
+  --attach Runner \
+  --duration 5 \
+  --output /tmp/impeller_ios_before.trace
+```
+
+Useful Apple `xctrace` options:
+
+* `--attach <pid-or-name>` (or `--process <name>`): Attach to a running process.
+* `--launch <app-path> [-- <args...>]`: Launch an app/binary under Instruments.
+* `--device <udid-or-name>`: Target a specific connected iOS device or simulator.
+* `--template <name>`: Override the default `"Metal System Trace"` template.
 
 ### Android Device over ADB
 
@@ -83,22 +118,28 @@ Useful options:
 
 ## 3. Summarize GPU Render Stages, Raster Frames, and FrameTimeline
 
-Extract per-stage GPU durations (`binning`, `render`, `blit`, `resolve`, `other`), slowest GPU stage slices, Flutter `1.raster` p50/p90/p99/max frame times, Android HWUI `RenderThread` `DrawFrame` durations (for Hybrid Composition and Texture Layer Hybrid Composition platform views), SurfaceFlinger `FrameTimeline` app vs. SurfaceFlinger jank counts (for HCPP and display pacing), and GPU counter averages including per-app `GPU Memory (app)` when `--package` is set:
+`summarize` auto-detects `.trace` bundles (exported via `xcrun xctrace export`) vs. `.pftrace` files (queried via Perfetto Trace Processor SQL) and emits the same `schema_version: 1` JSON format:
 
 ```bash
+# Perfetto (.pftrace):
 dart {skill_dir}/scripts/profile_gpu.dart summarize /tmp/impeller_before.pftrace \
   --package com.example.my_app \
+  --json-out /tmp/before_summary.json
+
+# Apple Metal System Trace (.trace):
+dart {skill_dir}/scripts/profile_gpu.dart summarize /tmp/impeller_macos_before.trace \
+  --process my_flutter_app \
   --json-out /tmp/before_summary.json
 ```
 
 ## 4. Diff Before and After an Engine Change
 
-Compare two `.pftrace` files or two precomputed `summarize` JSON files to surface frame-time and GPU render-stage regressions:
+Compare any two `.trace` bundles, `.pftrace` files, or precomputed `summarize` JSON files to surface frame-time and GPU render-stage regressions:
 
 ```bash
 dart {skill_dir}/scripts/profile_gpu.dart diff \
-  /tmp/impeller_before.pftrace /tmp/impeller_after.pftrace \
-  --package com.example.my_app \
+  /tmp/impeller_before.trace /tmp/impeller_after.trace \
+  --process my_flutter_app \
   --json-out /tmp/gpu_diff.json
 ```
 
@@ -108,6 +149,6 @@ dart {skill_dir}/scripts/profile_gpu.dart diff \
   ```bash
   dart {skill_dir}/scripts/profile_gpu_test.dart
   ```
-* **Verify populated GPU render stages**: Confirm `gpu_render_stages.total_stage_count > 0` in the summary output. If it is `0`, verify the workload is actively rendering frames during the capture window and that the device GPU driver exposes the `gpu.renderstages` Perfetto producer.
-* **Clean up temporary traces**: Remove `/tmp/*.pftrace` and temporary summary JSON files once analysis is complete.
+* **Verify populated GPU render stages**: Confirm `gpu_render_stages.total_stage_count > 0` in the summary output. If it is `0`, verify the workload is actively rendering frames during the capture window and (on Android/Linux) that the device GPU driver exposes the `gpu.renderstages` Perfetto producer.
+* **Clean up temporary traces**: Remove `/tmp/*.pftrace`, `/tmp/*.trace`, and temporary summary JSON files once analysis is complete.
 * **Canonical schema reference**: See [references/schema.md](references/schema.md) for the full `schema_version: 1` JSON specification.

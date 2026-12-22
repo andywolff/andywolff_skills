@@ -1,10 +1,11 @@
 #!/usr/bin/env dart
 // Zero-dependency unit tests for profile-impeller-gpu (.pbtx config generation,
-// CSV parsing, summary aggregation, and diff logic).
+// CSV parsing, xctrace XML parsing, summary aggregation, and diff logic).
 
 import 'dart:convert';
 import 'dart:io';
 
+import 'apple_xctrace.dart';
 import 'perfetto_config.dart';
 import 'trace_summary.dart';
 
@@ -294,10 +295,261 @@ Future<void> _testCliDiff() async {
   }
 }
 
+void _testXctraceHelpersAndArgs() {
+  _expect(
+    parseXctraceVersion('xctrace version 27.0 (27A266a)\n') ==
+        'xctrace version 27.0 (27A266a)',
+    'parseXctraceVersion should extract version line',
+  );
+
+  final templates = parseXctraceTemplates('''
+== Standard Templates ==
+Allocations
+Metal System Trace
+Time Profiler
+''');
+  _expect(templates.length == 3, 'expected 3 templates, got ${templates.length}');
+  _expect(templates.contains('Metal System Trace'), 'missing Metal System Trace');
+
+  final devices = parseXctraceDevices('''
+== Devices ==
+awolff-mac (A078F4B5-650A-5452-9AA2-20DEB50FA26E)
+Andy's iPhone (18.4) (00008120-001234567890001E)
+
+== Simulators ==
+iPhone 16 Pro Simulator (18.4) (BE023464-BEEB-4B5C-9CC6-26F955165FFD)
+''');
+  _expect(devices.length == 3, 'expected 3 devices, got ${devices.length}');
+  _expect(devices[0]['name'] == 'awolff-mac', 'unexpected host Mac name');
+  _expect(devices[0]['is_simulator'] == false, 'host Mac should not be simulator');
+  _expect(devices[1]['os_version'] == '18.4', 'expected iPhone OS version 18.4');
+  _expect(devices[1]['is_simulator'] == false, 'iPhone should not be simulator');
+  _expect(devices[2]['is_simulator'] == true, 'simulator flag should be true');
+
+  final allProcArgs = buildXctraceRecordArgs(
+    outputPath: '/tmp/out.trace',
+    durationSeconds: 5,
+  );
+  _expect(allProcArgs.contains('--all-processes'), 'default should use --all-processes');
+  _expect(allProcArgs.contains('5s'), 'expected 5s time limit');
+
+  final attachArgs = buildXctraceRecordArgs(
+    outputPath: '/tmp/out.trace',
+    durationSeconds: 3,
+    device: '00008120-001234567890001E',
+    attachTarget: 'Runner',
+  );
+  _expect(attachArgs.contains('--device'), 'expected --device');
+  _expect(attachArgs.contains('--attach'), 'expected --attach');
+  _expect(!attachArgs.contains('--all-processes'), 'should not include --all-processes');
+
+  final launchArgs = buildXctraceRecordArgs(
+    outputPath: '/tmp/out.trace',
+    durationSeconds: 4,
+    launchTarget: '/tmp/Runner.app',
+    launchArgs: const <String>['--enable-impeller'],
+  );
+  _expect(launchArgs.contains('--launch'), 'expected --launch');
+  _expect(launchArgs.last == '--enable-impeller', 'expected forwarded launch args');
+
+  _expectThrows<ArgumentError>(
+    () => buildXctraceRecordArgs(
+      outputPath: '/tmp/out.trace',
+      durationSeconds: 5,
+      attachTarget: 'Runner',
+      launchTarget: '/tmp/Runner.app',
+    ),
+    'combining attach and launch should throw ArgumentError',
+  );
+
+  _expect(matchesXctraceProcess('Runner (12345)', 'Runner'), 'exact process match');
+  _expect(matchesXctraceProcess('Runner (12345)', '12345'), 'PID match');
+  _expect(!matchesXctraceProcess('WindowServer (424)', 'Runner'), 'non-matching process');
+
+  _expect(isXctraceBundlePath('/tmp/capture.trace'), '.trace path detection');
+  _expect(isXctraceBundlePath('/tmp/capture.trace/'), 'trailing slash .trace detection');
+  _expect(!isXctraceBundlePath('/tmp/capture.pftrace'), '.pftrace should not be xctrace');
+  _expect(!isXctraceBundlePath(Directory.systemTemp.path), 'plain dir should not be xctrace');
+
+  // Quote-aware tag parsing when attribute values contain literal `>`.
+  const quotedGtXml = '''
+<trace-query-result><node>
+<schema name="test"><col><mnemonic>label</mnemonic></col></schema>
+<row><string id="1" fmt="a > b">a &gt; b</string></row>
+</node></trace-query-result>
+''';
+  final quotedTable = parseXctraceTableXml(quotedGtXml);
+  _expect(quotedTable.rows.length == 1, 'expected 1 row with > in attribute');
+  _expect(quotedTable.rows.first['label']?.fmt == 'a > b', 'expected fmt "a > b"');
+}
+
+void _testXctraceXmlParsingAndSummary() {
+  const tocXml = '''
+<?xml version="1.0"?>
+<trace-toc>
+  <run number="1">
+    <info>
+      <target>
+        <device platform="macOS" model="MacBook Pro" name="test-mac" os-version="27.2.1"/>
+      </target>
+      <summary>
+        <duration>2.500000</duration>
+        <template-name>Metal System Trace</template-name>
+      </summary>
+    </info>
+    <data>
+      <table schema="metal-gpu-intervals" target-pid="ALL"/>
+      <table schema="metal-application-intervals" target-pid="ALL"/>
+      <table schema="display-surface-swap"/>
+      <table schema="metal-current-allocated-size" target-pid="ALL"/>
+      <table schema="displayed-surfaces-per-second"/>
+    </data>
+  </run>
+</trace-toc>
+''';
+  final toc = parseXctraceToc(tocXml);
+  _expect(toc.durationSeconds == 2.5, 'expected 2.5s TOC duration');
+  _expect(toc.templateName == 'Metal System Trace', 'unexpected TOC template');
+  _expect(toc.schemas.contains('metal-gpu-intervals'), 'missing gpu schema in TOC');
+  _expect(toc.schemas.contains('display-surface-swap'), 'missing swap schema in TOC');
+
+  const gpuXml = '''
+<?xml version="1.0"?>
+<trace-query-result>
+<node xpath='//trace-toc[1]/run[1]/data[1]/table[1]'>
+<schema name="metal-gpu-intervals">
+  <col><mnemonic>start</mnemonic></col>
+  <col><mnemonic>duration</mnemonic></col>
+  <col><mnemonic>channel-name</mnemonic></col>
+  <col><mnemonic>process</mnemonic></col>
+  <col><mnemonic>channel-subtitle</mnemonic></col>
+  <col><mnemonic>cmdbuffer-id</mnemonic></col>
+  <col><mnemonic>gpu-submission-id</mnemonic></col>
+</schema>
+<row><start-time id="1" fmt="00:00.100">100000000</start-time><duration id="2" fmt="1.50 ms">1500000</duration><gpu-channel-name id="3" fmt="Vertex">Vertex</gpu-channel-name><process id="4" fmt="Runner (9001)"><pid id="5" fmt="9001">9001</pid></process><metal-object-label id="6" fmt="MainPass">MainPass</metal-object-label><metal-command-buffer-id id="7" fmt="0x10">16</metal-command-buffer-id><uint64 id="8" fmt="101">101</uint64></row>
+<row><start-time id="9" fmt="00:00.102">102000000</start-time><duration id="10" fmt="6.00 ms">6000000</duration><gpu-channel-name id="11" fmt="Fragment">Fragment</gpu-channel-name><sentinel/><metal-object-label ref="6"/><metal-command-buffer-id ref="7"/><uint64 id="12" fmt="102">102</uint64></row>
+<row><start-time id="13" fmt="00:00.110">110000000</start-time><duration id="14" fmt="2.00 ms">2000000</duration><gpu-channel-name id="15" fmt="Blit">Blit</gpu-channel-name><process id="16" fmt="WindowServer (424)"><pid id="17" fmt="424">424</pid></process><metal-object-label ref="6"/><metal-command-buffer-id id="18" fmt="0x99">153</metal-command-buffer-id><uint64 id="19" fmt="103">103</uint64></row>
+</node>
+</trace-query-result>
+''';
+
+  const appXml = '''
+<?xml version="1.0"?>
+<trace-query-result>
+<node xpath='//trace-toc[1]/run[1]/data[1]/table[2]'>
+<schema name="metal-application-intervals">
+  <col><mnemonic>start</mnemonic></col>
+  <col><mnemonic>duration</mnemonic></col>
+  <col><mnemonic>process</mnemonic></col>
+  <col><mnemonic>event-label</mnemonic></col>
+  <col><mnemonic>thread</mnemonic></col>
+  <col><mnemonic>event-type</mnemonic></col>
+  <col><mnemonic>cmdbuffer-id</mnemonic></col>
+  <col><mnemonic>encoder-id</mnemonic></col>
+</schema>
+<row><start-time id="1">100000000</start-time><duration id="2">4000000</duration><process id="3" fmt="Runner (9001)"><pid id="4">9001</pid></process><formatted-label id="5" fmt="Command Buffer 0 (Frame 1)"/> <thread id="6" fmt="io.flutter.1.raster (0x123)"><tid id="7">291</tid><process ref="3"/></thread><metal-event-name id="8" fmt="Encoding">Encoding</metal-event-name><metal-command-buffer-id id="9">16</metal-command-buffer-id><metal-command-buffer-id id="10">18446744073709551615</metal-command-buffer-id></row>
+<row><start-time id="11">101000000</start-time><duration id="12">1000000</duration><process ref="3"/><formatted-label id="13" fmt="Render Command 0"/><thread ref="6"/><metal-event-name ref="8"/><metal-command-buffer-id ref="9"/><metal-command-buffer-id id="14">17</metal-command-buffer-id></row>
+<row><start-time id="15">116000000</start-time><duration id="16">18000000</duration><process ref="3"/><formatted-label id="17" fmt="Command Buffer 0 (Frame 2)"/><thread ref="6"/><metal-event-name ref="8"/><metal-command-buffer-id id="18">18</metal-command-buffer-id><metal-command-buffer-id ref="10"/></row>
+</node>
+</trace-query-result>
+''';
+
+  const swapXml = '''
+<?xml version="1.0"?>
+<trace-query-result>
+<node xpath='//trace-toc[1]/run[1]/data[1]/table[3]'>
+<schema name="display-surface-swap">
+  <col><mnemonic>timestamp</mnemonic></col>
+  <col><mnemonic>delay</mnemonic></col>
+  <col><mnemonic>desired-presentation-time</mnemonic></col>
+</schema>
+<row><start-time id="1">100000000</start-time><start-time id="2">8000000</start-time><start-time id="3">99000000</start-time></row>
+<row><start-time id="4">125000000</start-time><start-time id="5">19000000</start-time><start-time id="6">116000000</start-time></row>
+</node>
+</trace-query-result>
+''';
+
+  const memXml = '''
+<?xml version="1.0"?>
+<trace-query-result>
+<node xpath='//trace-toc[1]/run[1]/data[1]/table[4]'>
+<schema name="metal-current-allocated-size">
+  <col><mnemonic>process</mnemonic></col>
+  <col><mnemonic>current-allocated-size</mnemonic></col>
+</schema>
+<row><process id="1" fmt="Runner (9001)"/><size-in-bytes id="2">67108864</size-in-bytes></row>
+<row><process ref="1"/><size-in-bytes id="3">134217728</size-in-bytes></row>
+<row><process id="4" fmt="WindowServer (424)"/><size-in-bytes id="5">500000000</size-in-bytes></row>
+</node>
+</trace-query-result>
+''';
+
+  const fpsXml = '''
+<?xml version="1.0"?>
+<trace-query-result>
+<node xpath='//trace-toc[1]/run[1]/data[1]/table[5]'>
+<schema name="displayed-surfaces-per-second">
+  <col><mnemonic>count</mnemonic></col>
+</schema>
+<row><uint32 id="1">60</uint32></row>
+<row><uint32 id="2">120</uint32></row>
+</node>
+</trace-query-result>
+''';
+
+  final summary = buildXctraceSummary(
+    tracePath: '/tmp/sample.trace',
+    traceDurationMs: toc.durationSeconds * 1000.0,
+    processFilter: 'Runner',
+    gpuIntervalsTable: parseXctraceTableXml(gpuXml),
+    appIntervalsTable: parseXctraceTableXml(appXml),
+    surfaceSwapTable: parseXctraceTableXml(swapXml),
+    allocatedSizeTable: parseXctraceTableXml(memXml),
+    surfacesPerSecondTable: parseXctraceTableXml(fpsXml),
+  );
+
+  _expect(summary['schema_version'] == 1, 'expected schema_version 1');
+  _expect(summary['backend'] == 'xctrace', 'expected backend xctrace');
+  _expect(summary['package'] == 'Runner', 'expected package Runner');
+
+  final gpu = summary['gpu_render_stages'] as Map<String, dynamic>;
+  // Both Vertex (direct process) and Fragment (attributed via cmdbuffer-id=16)
+  // belong to Runner; WindowServer Blit should be filtered out.
+  _expect(
+    gpu['total_stage_count'] == 2,
+    'expected 2 Runner GPU stages, got ${gpu['total_stage_count']}',
+  );
+  _expect(gpu['total_gpu_ms'] == 7.5, 'expected 7.5ms total_gpu_ms, got ${gpu['total_gpu_ms']}');
+  final buckets = gpu['buckets'] as Map<String, dynamic>;
+  _expect((buckets['binning'] as Map<String, dynamic>)['total_ms'] == 1.5, 'Vertex -> binning 1.5ms');
+  _expect((buckets['render'] as Map<String, dynamic>)['total_ms'] == 6.0, 'Fragment -> render 6.0ms');
+
+  final raster = summary['raster_frames'] as Map<String, dynamic>;
+  // Only the 2 Command Buffer rows on io.flutter.1.raster (not the nested Render Command).
+  _expect(raster['frame_count'] == 2, 'expected 2 raster frames, got ${raster['frame_count']}');
+  _expect(raster['jank_16ms_count'] == 1, 'expected 1 jank >16ms raster frame');
+
+  final timeline = summary['frame_timeline'] as Map<String, dynamic>;
+  _expect(timeline['total_frames'] == 2, 'expected 2 display swaps');
+  _expect(timeline['jank_frames'] == 1, 'expected 1 missed display deadline');
+
+  final counters = (summary['gpu_counters'] as List).cast<Map<String, dynamic>>();
+  _expect(counters.length == 2, 'expected 2 counters, got ${counters.length}');
+  final memCounter = counters.firstWhere((c) => c['name'] == 'GPU Memory (app)');
+  _expect(memCounter['sample_count'] == 2, 'WindowServer memory should be filtered out');
+  _expect(memCounter['max'] == 134217728.0, 'expected 128MiB max GPU memory');
+
+  final diff = diffTraceSummaries(summary, summary);
+  _expect(diff['backend'] == 'xctrace', 'diff of xctrace summaries should preserve backend');
+  _expect((diff['gpu_stage_deltas'] as List).isEmpty, 'identical xctrace diff should be empty');
+}
+
 Future<void> main() async {
   _testPbtxGeneration();
   _testCsvParsing();
   _testSummaryAndBucketing();
+  _testXctraceHelpersAndArgs();
+  _testXctraceXmlParsingAndSummary();
   await _testCliDiff();
   stdout.writeln('All profile_gpu_test checks passed.');
 }

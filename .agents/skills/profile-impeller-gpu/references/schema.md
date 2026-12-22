@@ -1,8 +1,10 @@
-# Perfetto GPU Timing Schema (`schema_version: 1`)
+# GPU Timing Summary Schema (`schema_version: 1`)
 
-`profile_gpu.dart` emits `schema_version: 1` JSON documents so `summarize` and `diff` outputs remain stable across Android GPUs (Adreno, Mali, PowerVR) and Flutter engine revisions.
+`profile_gpu.dart` emits backend-agnostic `schema_version: 1` JSON documents so `summarize` and `diff` outputs remain stable across Android GPUs (Adreno, Mali, PowerVR via `"backend": "perfetto"`), Linux Vulkan hosts (`"backend": "perfetto"`), Apple Silicon / iOS Metal GPUs (`"backend": "xctrace"`), and Flutter engine revisions.
 
 ## `summarize` Output
+
+`"backend"` is `"perfetto"` for `.pftrace` inputs and `"xctrace"` for Apple `.trace` bundles.
 
 ```json
 {
@@ -124,9 +126,18 @@ Vendor GPU render stage names are grouped into five normalized buckets:
 * `resolve`: `Resolve`, `Store`, `Load`, `GMEM`
 * `other`: All remaining stages (for example `Preempt`)
 
+## Apple `xctrace` Table Mapping (`"backend": "xctrace"`)
+
+When summarizing an Apple `Metal System Trace` `.trace` bundle:
+
+* `gpu_render_stages`: Extracted from `metal-gpu-intervals` (`channel-name` such as `Vertex`, `Fragment`, `Compute`, `Blit`), with `cmdbuffer-id` fallback attribution via `metal-application-intervals`.
+* `raster_frames`: Extracted from top-level command buffer encoding intervals in `metal-application-intervals`, preferring Flutter `*.raster` threads when present.
+* `frame_timeline`: Extracted from `display-surface-swap` presentation delays and desired presentation deadlines (falling back to `display-compositor-interval`).
+* `gpu_counters`: Aggregated from `metal-current-allocated-size` (`GPU Memory (app)` when filtered by `--process`, otherwise `Metal Allocated Memory`), `displayed-surfaces-per-second` (`Displayed Surfaces/sec`), and `gpu-counter-value` when hardware counters are recorded.
+
 ## `diff` Output
 
-`profile_gpu.dart diff` accepts either two `.pftrace` files or two precomputed `summarize` JSON files and emits:
+`profile_gpu.dart diff` accepts any combination of `.trace` bundles, `.pftrace` files, or precomputed `summarize` JSON files and emits:
 
 * `raster_frame_deltas`: `baseline`, `candidate`, `delta`, and `pct_change` for `frame_count`, `mean_ms`, `p50_ms`, `p90_ms`, `p99_ms`, `max_ms`, `jank_16ms_count`, and `jank_8ms_count`.
 * `render_thread_frame_deltas`: Same delta fields for Android HWUI `RenderThread` `DrawFrame` slices.
