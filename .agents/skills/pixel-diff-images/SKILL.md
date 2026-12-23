@@ -62,6 +62,20 @@ flutter test \
 * **`--crop` / `CROP_LTRB`** *(optional)*: Comma-separated Left, Top, Right, Bottom integer coordinates to crop a specific Region of Interest (e.g. `0,0,50,50`). If omitted, compares the full image. When crop coordinates and diff path are provided, the script automatically exports `${DIFF_PNG}_baseline_crop.png` and `${DIFF_PNG}_candidate_crop.png` alongside the diff heatmap.
 * **`--threshold`** *(optional, CLI runner only)*: Maximum channel delta tolerance before marking a diff (default: 0).
 
+### Option C: Batch Directory Diff & HTML Visual Gallery
+
+Compare two directories of golden PNGs (for example `before_goldens/` vs. `after_goldens/` from `impeller_unittests`) recursively, generate magenta heatmaps for changed images, and emit a self-contained offline HTML gallery with checkerboard backgrounds and click-to-zoom:
+
+```bash
+dart {skill_dir}/scripts/batch_diff.dart \
+  --baseline-dir /tmp/before_goldens \
+  --candidate-dir /tmp/after_goldens \
+  --out-dir /tmp/golden_diff \
+  --json-out /tmp/golden_diff/summary.json
+```
+
+Pass `--html-out <file>` to override the default `<out-dir>/report.html`, `--threshold <delta>` to allow minor channel deltas, or `--include-unchanged` to include identical PNGs in the gallery. Exits `0` when all PNGs match and `1` when any PNG is changed, added, or removed.
+
 ---
 
 ## Output Metrics & Interpretation
@@ -91,4 +105,5 @@ Run the standalone self-test to verify PNG encoding, decoding, cropping, and thr
 
 ```bash
 dart {skill_dir}/scripts/diff_images_test.dart
+dart {skill_dir}/scripts/batch_diff_test.dart
 ```

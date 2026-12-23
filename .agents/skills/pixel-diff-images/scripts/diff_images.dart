@@ -16,11 +16,55 @@ import 'dart:io';
 import 'dart:math' as math;
 import 'dart:typed_data';
 
-class _RgbaImage {
-  _RgbaImage(this.width, this.height, this.rgba);
+class RgbaImage {
+  RgbaImage(this.width, this.height, this.rgba);
   final int width;
   final int height;
   final Uint8List rgba;
+}
+
+class PixelDiffResult {
+  const PixelDiffResult({
+    required this.width,
+    required this.height,
+    required this.baselineWidth,
+    required this.baselineHeight,
+    required this.candidateWidth,
+    required this.candidateHeight,
+    required this.mismatchedPixels,
+    required this.totalPixels,
+    required this.maxDelta,
+    required this.minX,
+    required this.maxX,
+    required this.minY,
+    required this.maxY,
+    required this.diffPixels,
+    required this.baselineCrop,
+    required this.candidateCrop,
+  });
+
+  final int width;
+  final int height;
+  final int baselineWidth;
+  final int baselineHeight;
+  final int candidateWidth;
+  final int candidateHeight;
+  final int mismatchedPixels;
+  final int totalPixels;
+  final int maxDelta;
+  final int minX;
+  final int maxX;
+  final int minY;
+  final int maxY;
+  final Uint8List diffPixels;
+  final Uint8List baselineCrop;
+  final Uint8List candidateCrop;
+
+  bool get dimensionsDiffer =>
+      baselineWidth != candidateWidth || baselineHeight != candidateHeight;
+
+  double get diffPercent =>
+      totalPixels == 0 ? 0.0 : (mismatchedPixels / totalPixels) * 100.0;
 }
 
 final Uint32List _crcTable = _buildCrcTable();
@@ -70,7 +114,7 @@ int _paethPredictor(int a, int b, int c) {
   return c;
 }
 
-_RgbaImage _decodePng(String path) {
+RgbaImage decodePng(String path) {
   final data = File(path).readAsBytesSync();
   const sig = [137, 80, 78, 71, 13, 10, 26, 10];
   if (data.length < 8) {
@@ -221,10 +265,10 @@ _RgbaImage _decodePng(String path) {
     }
   }
 
-  return _RgbaImage(width, height, rgba);
+  return RgbaImage(width, height, rgba);
 }
 
-void _writePng(int width, int height, Uint8List rgba, String outputPath) {
+Uint8List encodePngBytes(int width, int height, Uint8List rgba) {
   final rowStride = width * 4;
   final raw = Uint8List(height * (rowStride + 1));
   for (var y = 0; y < height; y++) {
@@ -259,107 +303,35 @@ void _writePng(int width, int height, Uint8List rgba, String outputPath) {
   writeChunk(out, 'IHDR', ihdr.takeBytes());
   writeChunk(out, 'IDAT', compressed);
   writeChunk(out, 'IEND', const []);
-
-  final outFile = File(outputPath);
-  outFile.parent.createSync(recursive: true);
-  outFile.writeAsBytesSync(out.takeBytes());
+  return out.takeBytes();
 }
 
-void main(List<String> args) {
-  String? baselinePath;
-  String? candidatePath;
-  String? diffPath;
-  String? cropStr;
-  var threshold = 0;
+void writePng(int width, int height, Uint8List rgba, String outputPath) {
+  final outFile = File(outputPath);
+  outFile.parent.createSync(recursive: true);
+  outFile.writeAsBytesSync(encodePngBytes(width, height, rgba));
+}
 
-  for (var i = 0; i < args.length; i++) {
-    final arg = args[i];
-    String nextVal(String flag) {
-      if (i + 1 >= args.length) {
-        stderr.writeln('Error: Missing value for $flag');
-        exit(2);
-      }
-      return args[++i];
-    }
-
-    if (arg == '--baseline') {
-      baselinePath = nextVal(arg);
-    } else if (arg.startsWith('--baseline=')) {
-      baselinePath = arg.substring('--baseline='.length);
-    } else if (arg == '--candidate') {
-      candidatePath = nextVal(arg);
-    } else if (arg.startsWith('--candidate=')) {
-      candidatePath = arg.substring('--candidate='.length);
-    } else if (arg == '--diff') {
-      diffPath = nextVal(arg);
-    } else if (arg.startsWith('--diff=')) {
-      diffPath = arg.substring('--diff='.length);
-    } else if (arg == '--crop') {
-      cropStr = nextVal(arg);
-    } else if (arg.startsWith('--crop=')) {
-      cropStr = arg.substring('--crop='.length);
-    } else if (arg == '--threshold') {
-      threshold = int.parse(nextVal(arg));
-    } else if (arg.startsWith('--threshold=')) {
-      threshold = int.parse(arg.substring('--threshold='.length));
-    } else if (arg == '--help' || arg == '-h') {
-      stdout.writeln(
-        'Usage: dart diff_images.dart --baseline <png> --candidate <png> '
-        '[--diff <png>] [--crop l,t,r,b] [--threshold <int>]',
-      );
-      exit(0);
-    } else {
-      stderr.writeln('Error: Unknown argument: $arg');
-      exit(2);
-    }
-  }
-
-  if (baselinePath == null || candidatePath == null) {
-    stderr.writeln('Error: --baseline and --candidate are required.');
-    exit(2);
-  }
-  if (!File(baselinePath).existsSync()) {
-    stderr.writeln('Error: Baseline image not found: $baselinePath');
-    exit(1);
-  }
-  if (!File(candidatePath).existsSync()) {
-    stderr.writeln('Error: Candidate image not found: $candidatePath');
-    exit(1);
-  }
-
-  final img1 = _decodePng(baselinePath);
-  final img2 = _decodePng(candidatePath);
-
-  if (img1.width != img2.width || img1.height != img2.height) {
-    stdout.writeln(
-      'Warning: Dimensions differ! '
-      'Baseline: ${img1.width}x${img1.height}, '
-      'Candidate: ${img2.width}x${img2.height}',
-    );
-  }
-
-  var cropL = 0;
-  var cropT = 0;
-  var cropR = math.min(img1.width, img2.width);
-  var cropB = math.min(img1.height, img2.height);
-
-  if (cropStr != null) {
-    final parts = cropStr.split(',').map((s) => int.tryParse(s.trim())).toList();
-    if (parts.length != 4 || parts.any((p) => p == null)) {
-      stderr.writeln('Error: --crop must be 4 integers: left,top,right,bottom');
-      exit(2);
-    }
-    cropL = parts[0]!.clamp(0, cropR);
-    cropT = parts[1]!.clamp(0, cropB);
-    cropR = parts[2]!.clamp(cropL, cropR);
-    cropB = parts[3]!.clamp(cropT, cropB);
-  }
+PixelDiffResult compareImages(
+  RgbaImage img1,
+  RgbaImage img2, {
+  int? cropLeft,
+  int? cropTop,
+  int? cropRight,
+  int? cropBottom,
+  int threshold = 0,
+}) {
+  final minW = math.min(img1.width, img2.width);
+  final minH = math.min(img1.height, img2.height);
+  final cropL = (cropLeft ?? 0).clamp(0, minW);
+  final cropT = (cropTop ?? 0).clamp(0, minH);
+  final cropR = (cropRight ?? minW).clamp(cropL, minW);
+  final cropB = (cropBottom ?? minH).clamp(cropT, minH);
 
   final regionW = cropR - cropL;
   final regionH = cropB - cropT;
   if (regionW <= 0 || regionH <= 0) {
-    stderr.writeln('Error: Invalid crop region: ${regionW}x$regionH');
-    exit(2);
+    throw ArgumentError('Invalid crop region: ${regionW}x$regionH');
   }
 
   final diffPixels = Uint8List(regionW * regionH * 4);
@@ -432,18 +404,144 @@ void main(List<String> args) {
     }
   }
 
-  final totalPixels = regionW * regionH;
-  final diffPct = (totalDiffCount / totalPixels) * 100.0;
+  return PixelDiffResult(
+    width: regionW,
+    height: regionH,
+    baselineWidth: img1.width,
+    baselineHeight: img1.height,
+    candidateWidth: img2.width,
+    candidateHeight: img2.height,
+    mismatchedPixels: totalDiffCount,
+    totalPixels: regionW * regionH,
+    maxDelta: maxDelta,
+    minX: minX,
+    maxX: maxX,
+    minY: minY,
+    maxY: maxY,
+    diffPixels: diffPixels,
+    baselineCrop: baselineCrop,
+    candidateCrop: candidateCrop,
+  );
+}
+
+void main(List<String> args) {
+  String? baselinePath;
+  String? candidatePath;
+  String? diffPath;
+  String? cropStr;
+  var threshold = 0;
+
+  for (var i = 0; i < args.length; i++) {
+    final arg = args[i];
+    String nextVal(String flag) {
+      if (i + 1 >= args.length) {
+        stderr.writeln('Error: Missing value for $flag');
+        exit(2);
+      }
+      return args[++i];
+    }
+
+    if (arg == '--baseline') {
+      baselinePath = nextVal(arg);
+    } else if (arg.startsWith('--baseline=')) {
+      baselinePath = arg.substring('--baseline='.length);
+    } else if (arg == '--candidate') {
+      candidatePath = nextVal(arg);
+    } else if (arg.startsWith('--candidate=')) {
+      candidatePath = arg.substring('--candidate='.length);
+    } else if (arg == '--diff') {
+      diffPath = nextVal(arg);
+    } else if (arg.startsWith('--diff=')) {
+      diffPath = arg.substring('--diff='.length);
+    } else if (arg == '--crop') {
+      cropStr = nextVal(arg);
+    } else if (arg.startsWith('--crop=')) {
+      cropStr = arg.substring('--crop='.length);
+    } else if (arg == '--threshold') {
+      threshold = int.parse(nextVal(arg));
+    } else if (arg.startsWith('--threshold=')) {
+      threshold = int.parse(arg.substring('--threshold='.length));
+    } else if (arg == '--help' || arg == '-h') {
+      stdout.writeln(
+        'Usage: dart diff_images.dart --baseline <png> --candidate <png> '
+        '[--diff <png>] [--crop l,t,r,b] [--threshold <int>]',
+      );
+      exit(0);
+    } else {
+      stderr.writeln('Error: Unknown argument: $arg');
+      exit(2);
+    }
+  }
+
+  if (baselinePath == null || candidatePath == null) {
+    stderr.writeln('Error: --baseline and --candidate are required.');
+    exit(2);
+  }
+  if (!File(baselinePath).existsSync()) {
+    stderr.writeln('Error: Baseline image not found: $baselinePath');
+    exit(1);
+  }
+  if (!File(candidatePath).existsSync()) {
+    stderr.writeln('Error: Candidate image not found: $candidatePath');
+    exit(1);
+  }
+
+  final img1 = decodePng(baselinePath);
+  final img2 = decodePng(candidatePath);
+
+  if (img1.width != img2.width || img1.height != img2.height) {
+    stdout.writeln(
+      'Warning: Dimensions differ! '
+      'Baseline: ${img1.width}x${img1.height}, '
+      'Candidate: ${img2.width}x${img2.height}',
+    );
+  }
+
+  int? cropL;
+  int? cropT;
+  int? cropR;
+  int? cropB;
+  if (cropStr != null) {
+    final parts = cropStr.split(',').map((s) => int.tryParse(s.trim())).toList();
+    if (parts.length != 4 || parts.any((p) => p == null)) {
+      stderr.writeln('Error: --crop must be 4 integers: left,top,right,bottom');
+      exit(2);
+    }
+    cropL = parts[0];
+    cropT = parts[1];
+    cropR = parts[2];
+    cropB = parts[3];
+  }
+
+  late final PixelDiffResult res;
+  try {
+    res = compareImages(
+      img1,
+      img2,
+      cropLeft: cropL,
+      cropTop: cropT,
+      cropRight: cropR,
+      cropBottom: cropB,
+      threshold: threshold,
+    );
+  } on ArgumentError catch (e) {
+    stderr.writeln('Error: ${e.message}');
+    exit(2);
+  }
 
   stdout.writeln('------------------------------------------------------------');
   stdout.writeln('Visual Differential Results:');
-  stdout.writeln('  Region Size:       ${regionW}x$regionH ($totalPixels px)');
   stdout.writeln(
-    '  Mismatched Pixels: $totalDiffCount / $totalPixels (${diffPct.toStringAsFixed(2)}%)',
+    '  Region Size:       ${res.width}x${res.height} (${res.totalPixels} px)',
   );
-  stdout.writeln('  Max Channel Delta: $maxDelta');
-  if (totalDiffCount > 0) {
-    stdout.writeln('  Diff Bounding Box: x=[$minX..$maxX], y=[$minY..$maxY]');
+  stdout.writeln(
+    '  Mismatched Pixels: ${res.mismatchedPixels} / ${res.totalPixels} (${res.diffPercent.toStringAsFixed(2)}%)',
+  );
+  stdout.writeln('  Max Channel Delta: ${res.maxDelta}');
+  if (res.mismatchedPixels > 0) {
+    stdout.writeln(
+      '  Diff Bounding Box: x=[${res.minX}..${res.maxX}], y=[${res.minY}..${res.maxY}]',
+    );
   }
   stdout.writeln('------------------------------------------------------------');
 
@@ -451,20 +549,20 @@ void main(List<String> args) {
     final basePath = diffPath.endsWith('.png')
         ? diffPath.substring(0, diffPath.length - 4)
         : diffPath;
-    _writePng(regionW, regionH, diffPixels, diffPath);
+    writePng(res.width, res.height, res.diffPixels, diffPath);
     stdout.writeln('Diff heatmap saved to: $diffPath');
 
     if (cropStr != null) {
       final baseCropPath = '${basePath}_baseline_crop.png';
       final candCropPath = '${basePath}_candidate_crop.png';
-      _writePng(regionW, regionH, baselineCrop, baseCropPath);
-      _writePng(regionW, regionH, candidateCrop, candCropPath);
+      writePng(res.width, res.height, res.baselineCrop, baseCropPath);
+      writePng(res.width, res.height, res.candidateCrop, candCropPath);
       stdout.writeln('Cropped baseline saved to: $baseCropPath');
       stdout.writeln('Cropped candidate saved to: $candCropPath');
     }
   }
 
-  if (totalDiffCount > 0) {
+  if (res.mismatchedPixels > 0) {
     stdout.writeln('FAILED: Images differ.');
     exit(1);
   } else {
