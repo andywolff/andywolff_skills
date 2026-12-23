@@ -9,6 +9,7 @@ import 'dart:io';
 
 import 'android_adb.dart' as adb;
 import 'apple_xctrace.dart' as apple_xctrace;
+import 'html_report.dart' as html_report;
 import 'linux_perfetto.dart' as linux_perfetto;
 import 'perfetto_config.dart';
 import 'trace_summary.dart';
@@ -49,8 +50,12 @@ Commands:
           [--json-out <file>] [-- <launch-args...>]
   summarize <trace.pftrace|capture.trace> [--package <pkg>] [--process <name>]
             [--trace-processor <path>] [--top-slowest <n>] [--json-out <file>]
+            [--html-out <file.html>] [--title <text>]
   diff <baseline> <candidate> [--package <pkg>] [--process <name>]
        [--trace-processor <path>] [--json-out <file>]
+       [--html-out <file.html>] [--title <text>]
+  report <summary_or_diff.json> --html-out <file.html> [--title <text>]
+         [--json-out <file>]
 ''');
 }
 
@@ -443,6 +448,13 @@ void _emitJson(Map<String, dynamic> payload, String? jsonOutPath) {
   stdout.write(formatted);
 }
 
+void _writeHtmlOut(String? htmlOutPath, String htmlContent) {
+  if (htmlOutPath == null || htmlOutPath.isEmpty) return;
+  final outFile = File(htmlOutPath);
+  outFile.parent.createSync(recursive: true);
+  outFile.writeAsStringSync(htmlContent);
+}
+
 Future<int> _run(List<String> args) async {
   if (args.isEmpty || args.first == '--help' || args.first == '-h') {
     _printUsage();
@@ -461,6 +473,8 @@ Future<int> _run(List<String> args) async {
       return _handleSummarize(rest);
     case 'diff':
       return _handleDiff(rest);
+    case 'report':
+      return _handleReport(rest);
     default:
       throw _UsageException('Unknown command: $command');
   }
@@ -839,6 +853,8 @@ Future<int> _handleSummarize(List<String> args) async {
       'trace-processor',
       'top-slowest',
       'json-out',
+      'html-out',
+      'title',
     },
   );
   if (parsed.positionals.length != 1) {
@@ -855,30 +871,40 @@ Future<int> _handleSummarize(List<String> args) async {
   final inputPath = parsed.positionals.first;
   final filter = parsed.options['package'] ?? parsed.options['process'];
 
+  final Map<String, dynamic> summary;
   if (apple_xctrace.isXctraceBundlePath(inputPath)) {
-    final summary = await apple_xctrace.summarizeXctrace(
+    summary = await apple_xctrace.summarizeXctrace(
       tracePath: inputPath,
       processFilter: filter,
       topSlowestCount: topSlowest,
     );
-    _emitJson(summary, parsed.options['json-out']);
-    return 0;
-  }
+  } else {
+    final tp = await resolveTraceProcessorPath(parsed.options['trace-processor']);
+    if (tp == null) {
+      throw StateError(
+        'trace_processor_shell not found. Download Perfetto trace processor '
+        '(https://get.perfetto.dev/trace_processor) or pass --trace-processor <path>.',
+      );
+    }
 
-  final tp = await resolveTraceProcessorPath(parsed.options['trace-processor']);
-  if (tp == null) {
-    throw StateError(
-      'trace_processor_shell not found. Download Perfetto trace processor '
-      '(https://get.perfetto.dev/trace_processor) or pass --trace-processor <path>.',
+    summary = await _summarizeTrace(
+      tracePath: inputPath,
+      traceProcessorPath: tp,
+      packageFilter: filter,
+      topSlowestCount: topSlowest,
     );
   }
 
-  final summary = await _summarizeTrace(
-    tracePath: inputPath,
-    traceProcessorPath: tp,
-    packageFilter: filter,
-    topSlowestCount: topSlowest,
-  );
+  final htmlOut = parsed.options['html-out'];
+  if (htmlOut != null && htmlOut.isNotEmpty) {
+    _writeHtmlOut(
+      htmlOut,
+      html_report.renderSummaryHtmlReport(
+        summary,
+        title: parsed.options['title'],
+      ),
+    );
+  }
   _emitJson(summary, parsed.options['json-out']);
   return 0;
 }
@@ -891,6 +917,8 @@ Future<int> _handleDiff(List<String> args) async {
       'process',
       'trace-processor',
       'json-out',
+      'html-out',
+      'title',
     },
   );
   if (parsed.positionals.length != 2) {
@@ -910,6 +938,56 @@ Future<int> _handleDiff(List<String> args) async {
   );
 
   final diff = diffTraceSummaries(baseline, candidate);
+  final htmlOut = parsed.options['html-out'];
+  if (htmlOut != null && htmlOut.isNotEmpty) {
+    _writeHtmlOut(
+      htmlOut,
+      html_report.renderDiffHtmlReport(
+        diff,
+        title: parsed.options['title'],
+      ),
+    );
+  }
   _emitJson(diff, parsed.options['json-out']);
+  return 0;
+}
+
+Future<int> _handleReport(List<String> args) async {
+  final parsed = _parseArgs(
+    args,
+    valueOptions: const <String>{'html-out', 'title', 'json-out'},
+  );
+  if (parsed.positionals.length != 1) {
+    throw _UsageException('report requires <summary_or_diff.json>');
+  }
+  final htmlOut = parsed.options['html-out'];
+  if (htmlOut == null || htmlOut.isEmpty) {
+    throw _UsageException('report requires --html-out <file.html>');
+  }
+
+  final inputPath = parsed.positionals.first;
+  final inputFile = File(inputPath);
+  if (!inputFile.existsSync()) {
+    throw StateError('Input JSON file not found: $inputPath');
+  }
+  final decoded = jsonDecode(inputFile.readAsStringSync());
+  if (decoded is! Map<String, dynamic>) {
+    throw StateError('Expected JSON object in $inputPath');
+  }
+
+  final isDiff = decoded.containsKey('raster_frame_deltas') ||
+      decoded.containsKey('gpu_stage_summary_deltas');
+  final html = html_report.renderProfileHtmlReport(
+    decoded,
+    title: parsed.options['title'],
+  );
+  _writeHtmlOut(htmlOut, html);
+
+  _emitJson(<String, dynamic>{
+    'schema_version': 1,
+    'report_type': isDiff ? 'diff' : 'summarize',
+    'input_path': inputFile.absolute.path,
+    'html_out': File(htmlOut).absolute.path,
+  }, parsed.options['json-out']);
   return 0;
 }

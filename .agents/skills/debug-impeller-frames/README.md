@@ -68,7 +68,17 @@ dart /path/to/andywolff_skills/.agents/skills/debug-impeller-frames/scripts/fram
 
 For interactive Linux or Android `.rdc` triage without paying cold replay startup costs on every query, you can wire `scripts/mcp_server.dart` as a local stdio MCP server. See [references/mcp.md](references/mcp.md) for the `mcp_config.json` snippet and tool list.
 
-## 4. Verification
+## 4. HTML Visual Reports
+
+Generate offline HTML visual reports directly via `--html-out <file.html>` on `overview`, `dump`, `diff`, or `pixel-history`, or render from saved JSON and PNG artifacts with `report` (embeds PNGs as base64 data URIs by default; pass `--link-images` to link file paths instead):
+
+```sh
+dart /path/to/andywolff_skills/.agents/skills/debug-impeller-frames/scripts/frame_debug.dart report /tmp/overview.json --dump-dir /tmp/pass_pngs --html-out /tmp/overview.html
+dart /path/to/andywolff_skills/.agents/skills/debug-impeller-frames/scripts/frame_debug.dart report /tmp/frame_diff.json --baseline-dump /tmp/before_pngs --candidate-dump /tmp/after_pngs --html-out /tmp/diff.html
+dart /path/to/andywolff_skills/.agents/skills/debug-impeller-frames/scripts/frame_debug.dart report /tmp/pixel_history.json --image /tmp/final.png --html-out /tmp/pixel_history.html
+```
+
+## 5. Verification
 
 Run static analysis and the pure-Dart unit test suites:
 

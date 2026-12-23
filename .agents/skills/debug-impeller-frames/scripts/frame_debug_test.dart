@@ -6,6 +6,8 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'adapters/metal_gpudebug.dart' as metal;
+import 'frame_diff.dart';
+import 'html_report.dart' as html_report;
 
 void _expect(bool condition, String message) {
   if (!condition) {
@@ -217,6 +219,9 @@ Future<void> main() async {
           (badCountProc.stderr as String).contains('--count must be an integer'),
       'Expected --count 0 to fail with exit 2, got ${badCountProc.exitCode}: ${badCountProc.stderr}',
     );
+
+    // 8. Self-contained HTML visual reports (overview filmstrip, diff, pixel-history, escaping, CLI report).
+    await _testHtmlReports(frameDebugScript, tmpDir);
 
     stdout.writeln('All debug-impeller-frames tests passed.');
   } finally {
@@ -631,5 +636,204 @@ Future<void> _testMetalClientIntegration(Directory tmpDir) async {
         exported[0]['eid'] == 20 &&
         File(exported[0]['png_path'] as String).existsSync(),
     'Expected default dump to skip depth-only pass and export to space path: $exported',
+  );
+}
+
+List<int> _minimalPngBytes(int width, int height) {
+  // Valid PNG signature + 13-byte IHDR chunk carrying width and height.
+  return <int>[
+    0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
+    0x00, 0x00, 0x00, 0x0D, // IHDR length
+    0x49, 0x48, 0x44, 0x52, // 'IHDR'
+    (width >> 24) & 0xFF,
+    (width >> 16) & 0xFF,
+    (width >> 8) & 0xFF,
+    width & 0xFF,
+    (height >> 24) & 0xFF,
+    (height >> 16) & 0xFF,
+    (height >> 8) & 0xFF,
+    height & 0xFF,
+    0x08, 0x06, 0x00, 0x00, 0x00, // 8-bit RGBA
+    0x00, 0x00, 0x00, 0x00, // CRC placeholder
+  ];
+}
+
+Future<void> _testHtmlReports(String frameDebugScript, Directory tmpDir) async {
+  final htmlDir = Directory('${tmpDir.path}/html_reports')..createSync(recursive: true);
+  final dumpA = Directory('${htmlDir.path}/dump_a')..createSync();
+  final dumpB = Directory('${htmlDir.path}/dump_b')..createSync();
+  final heatDir = Directory('${htmlDir.path}/heatmaps')..createSync();
+
+  final pngA = File('${dumpA.path}/pass_00_eid_20_EntityPass.png')
+    ..writeAsBytesSync(_minimalPngBytes(64, 48));
+  File('${dumpB.path}/pass_00_eid_22_EntityPass.png')
+    ..writeAsBytesSync(_minimalPngBytes(64, 48));
+  File('${heatDir.path}/pass_00_heatmap.png')
+    ..writeAsBytesSync(_minimalPngBytes(64, 48));
+
+  final dims = html_report.readPngDimensions(pngA.readAsBytesSync());
+  _expect(dims != null && dims.width == 64 && dims.height == 48, 'readPngDimensions failed: $dims');
+
+  final overview = <String, dynamic>{
+    'schema_version': 1,
+    'backend': 'renderdoc',
+    'capture_path': '/tmp/<script>bad</script>_frame.rdc',
+    'graphics_api': 'Vulkan',
+    'summary': {
+      'render_pass_count': 1,
+      'draw_call_count': 2,
+      'clear_count': 0,
+      'copy_count': 0,
+      'resolve_count': 1,
+      'texture_count': 1,
+      'total_texture_bytes': 12582912,
+      'buffer_count': 1,
+      'total_buffer_bytes': 1024000,
+    },
+    'render_passes': [
+      {
+        'index': 0,
+        'label': 'EntityPass <Color> "MSAA"',
+        'start_eid': 10,
+        'end_eid': 20,
+        'last_draw_eid': 20,
+        'draw_count': 2,
+        'color_targets': [
+          {'id': 'ResourceId::524', 'name': 'EntityPass <Color> "MSAA"'},
+        ],
+        'draws': [
+          {'eid': 10, 'name': 'vkCmdDraw()', 'markers': ['Clip <Stencil>']},
+          {'eid': 20, 'name': 'vkCmdDraw()', 'markers': ['Solid Fill']},
+        ],
+      },
+    ],
+    'textures': [
+      {
+        'id': 'ResourceId::524',
+        'name': 'EntityPass <Color> "MSAA"',
+        'width': 1024,
+        'height': 768,
+        'ms_samp': 4,
+        'format': 'B8G8R8A8_UNORM',
+        'byte_size': 12582912,
+      },
+    ],
+    'buffers': [
+      {'id': 'ResourceId::221', 'name': 'Buffer 221', 'byte_size': 1024000},
+    ],
+  };
+
+  final ovHtml = html_report.renderOverviewHtmlReport(
+    overview,
+    dumpDir: dumpA.path,
+  );
+  _expect(ovHtml.contains('checker-box'), 'overview HTML missing checkerboard transparency backdrop');
+  _expect(ovHtml.contains('data:image/png;base64,'), 'overview HTML should embed PNG data URI by default');
+  _expect(ovHtml.contains('1024x768 · 4x MSAA · B8G8R8A8_UNORM'), 'overview HTML missing attachment metadata');
+  _expect(ovHtml.contains('zoom-modal'), 'overview HTML missing click-to-zoom lightbox');
+  _expect(!ovHtml.contains('innerHTML'), 'inline JS must not use innerHTML');
+  _expect(!ovHtml.contains('<script>bad</script>'), 'capture path must be HTML-escaped');
+  _expect(ovHtml.contains('EntityPass &lt;Color&gt; &quot;MSAA&quot;'), 'pass label must be HTML-escaped');
+
+  // --link-images mode omits data URI and uses file path.
+  final linkedHtml = html_report.renderOverviewHtmlReport(
+    overview,
+    dumpDir: dumpA.path,
+    embedImages: false,
+    htmlOutPath: '${htmlDir.path}/linked.html',
+  );
+  _expect(!linkedHtml.contains('data:image/png;base64,'), 'linked mode should not embed base64 PNGs');
+  _expect(linkedHtml.contains('dump_a/pass_00_eid_20_EntityPass.png'), 'linked mode should emit relative PNG path');
+
+  // Diff HTML with matched passes, slider, and heatmap.
+  final candOverview = jsonDecode(jsonEncode(overview)) as Map<String, dynamic>;
+  (candOverview['summary'] as Map<String, dynamic>)['draw_call_count'] = 3;
+  ((candOverview['render_passes'] as List)[0] as Map<String, dynamic>)['draw_count'] = 3;
+  final diff = diffOverviews(overview, candOverview);
+  final diffHtml = html_report.renderDiffHtmlReport(
+    diff,
+    baselineDumpDir: dumpA.path,
+    candidateDumpDir: dumpB.path,
+    heatmapDir: heatDir.path,
+  );
+  _expect(diffHtml.contains('cmp-range'), 'diff HTML missing interactive slider control');
+  _expect(diffHtml.contains('Diff Heatmap'), 'diff HTML missing embedded heatmap panel');
+  _expect(diffHtml.contains('MATCHED'), 'diff HTML missing matched pass badge');
+
+  // Pixel-history HTML with crosshair overlay at (18, 27).
+  final ph = <String, dynamic>{
+    'schema_version': 1,
+    'backend': 'renderdoc',
+    'capture_path': '/tmp/frame.rdc',
+    'x': 18,
+    'y': 27,
+    'reference_eid': 20,
+    'texture': {'id': 'ResourceId::524', 'name': 'Swapchain <RT>'},
+    'events': [
+      {
+        'eid': 10,
+        'name': 'vkCmdDraw()',
+        'markers': ['Intersect Clip'],
+        'passed': false,
+        'failed_reasons': {
+          'scissor': false,
+          'backface': false,
+          'depth_clip': false,
+          'depth_test': false,
+          'stencil_test': true,
+          'shader_discard': false,
+          'sample_masked': false,
+        },
+        'pre_mod': {'rgba': [0.0, 0.0, 0.0, 0.0], 'depth': 1.0, 'stencil': 0},
+        'shader_out': {'rgba': [1.0, 0.0, 0.0, 1.0], 'depth': 0.5},
+        'post_mod': {'rgba': [0.0, 0.0, 0.0, 0.0], 'depth': 1.0, 'stencil': 0},
+      },
+      {
+        'eid': 20,
+        'name': 'vkCmdDraw()',
+        'markers': ['Solid Fill'],
+        'passed': true,
+        'failed_reasons': {'stencil_test': false},
+        'pre_mod': {'rgba': [0.0, 0.0, 0.0, 0.0], 'depth': 1.0, 'stencil': 1},
+        'shader_out': {'rgba': [0.2, 0.6, 1.0, 1.0], 'depth': 0.4},
+        'post_mod': {'rgba': [0.2, 0.6, 1.0, 1.0], 'depth': 0.4, 'stencil': 1},
+      },
+    ],
+  };
+  final phHtml = html_report.renderPixelHistoryHtmlReport(
+    ph,
+    imagePath: pngA.path,
+  );
+  _expect(phHtml.contains('data-crosshair-x="18"'), 'pixel-history HTML missing crosshair x');
+  _expect(phHtml.contains('data-crosshair-y="27"'), 'pixel-history HTML missing crosshair y');
+  _expect(phHtml.contains('viewBox="0 0 64 48"'), 'pixel-history SVG viewBox should match PNG dimensions');
+  _expect(phHtml.contains('cx="18" cy="27"'), 'pixel-history crosshair reticle coordinates mismatch');
+  _expect(phHtml.contains('stencil_test'), 'pixel-history HTML missing failed stencil_test badge');
+  _expect(phHtml.contains('Swapchain &lt;RT&gt;'), 'pixel-history texture name must be escaped');
+
+  // CLI end-to-end: `report` subcommand on overview.json and pixel_history.json.
+  final ovJsonPath = '${htmlDir.path}/overview.json';
+  final phJsonPath = '${htmlDir.path}/pixel_history.json';
+  final ovOutHtml = '${htmlDir.path}/overview.html';
+  final phOutHtml = '${htmlDir.path}/pixel_history.html';
+  File(ovJsonPath).writeAsStringSync(jsonEncode(overview));
+  File(phJsonPath).writeAsStringSync(jsonEncode(ph));
+
+  final ovProc = await Process.run(
+    Platform.resolvedExecutable,
+    [frameDebugScript, 'report', ovJsonPath, '--dump-dir', dumpA.path, '--html-out', ovOutHtml],
+  );
+  _expect(
+    ovProc.exitCode == 0 && File(ovOutHtml).existsSync(),
+    'CLI report overview failed: ${ovProc.stderr}',
+  );
+
+  final phProc = await Process.run(
+    Platform.resolvedExecutable,
+    [frameDebugScript, 'report', phJsonPath, '--image', pngA.path, '--html-out', phOutHtml],
+  );
+  _expect(
+    phProc.exitCode == 0 && File(phOutHtml).existsSync(),
+    'CLI report pixel-history failed: ${phProc.stderr}',
   );
 }
