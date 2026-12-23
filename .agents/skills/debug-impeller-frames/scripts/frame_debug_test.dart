@@ -673,6 +673,10 @@ Future<void> _testHtmlReports(String frameDebugScript, Directory tmpDir) async {
 
   final dims = html_report.readPngDimensions(pngA.readAsBytesSync());
   _expect(dims != null && dims.width == 64 && dims.height == 48, 'readPngDimensions failed: $dims');
+  // Reject non-IHDR chunk and >31-bit width.
+  final badChunk = List<int>.from(_minimalPngBytes(64, 48))..[12] = 0x58;
+  _expect(html_report.readPngDimensions(badChunk) == null, 'bad IHDR type must return null');
+  _expect(html_report.readPngDimensions(_minimalPngBytes(0x80000001, 10)) == null, 'MSB-set width must return null');
 
   final overview = <String, dynamic>{
     'schema_version': 1,
@@ -735,17 +739,52 @@ Future<void> _testHtmlReports(String frameDebugScript, Directory tmpDir) async {
   _expect(!ovHtml.contains('<script>bad</script>'), 'capture path must be HTML-escaped');
   _expect(ovHtml.contains('EntityPass &lt;Color&gt; &quot;MSAA&quot;'), 'pass label must be HTML-escaped');
 
-  // --link-images mode omits data URI and uses file path.
+  // Metal clear-only pass matching + non-PNG / saved:false rejection.
+  final metalDumpDir = Directory('${htmlDir.path}/metal_dump')..createSync();
+  File('${metalDumpDir.path}/pass_00_clear_only_ClearPass.png')
+      .writeAsBytesSync(_minimalPngBytes(32, 32));
+  final secretTxt = File('${metalDumpDir.path}/secret.txt')..writeAsStringSync('top-secret');
+  final metalOverview = <String, dynamic>{
+    'schema_version': 1,
+    'backend': 'metal',
+    'capture_path': '/tmp/m.gputrace',
+    'summary': {'render_pass_count': 1, 'draw_call_count': 0},
+    'render_passes': [
+      {'index': 0, 'label': 'ClearPass', 'start_eid': 0, 'end_eid': 0, 'last_draw_eid': null, 'draw_count': 0, 'draws': []},
+    ],
+  };
+  final metalOvHtml = html_report.renderOverviewHtmlReport(metalOverview, dumpDir: metalDumpDir.path);
+  _expect(metalOvHtml.contains('data:image/png;base64,'), 'Metal clear-only PNG should match pass 0');
+  _expect(!metalOvHtml.contains('Additional Exported Attachments'), 'matched Metal clear-only PNG should not spill to Additional');
+
+  final dumpWithFailedAndSecret = <String, dynamic>{
+    'schema_version': 1,
+    'backend': 'renderdoc',
+    'capture_path': '/tmp/f.rdc',
+    'exported': [
+      {'eid': null, 'rt_index': 0, 'texture_name': 'FailedRT', 'png_path': pngA.path, 'saved': false},
+      {'eid': 12, 'rt_index': 0, 'texture_name': 'Secret', 'png_path': secretTxt.path, 'saved': true},
+    ],
+  };
+  final dumpHtml = html_report.renderDumpHtmlReport(dumpWithFailedAndSecret);
+  _expect(dumpHtml.contains('EID n/a'), 'null eid should render EID n/a');
+  _expect(dumpHtml.contains('saved: false'), 'saved: false should not embed PNG');
+  _expect(!dumpHtml.contains('data:image/png;base64,'), 'non-PNG secret.txt must never be base64-embedded');
+
+  // --link-images mode omits data URI and computes sibling relative paths.
+  final reportsDir = Directory('${htmlDir.path}/reports_out')..createSync();
   final linkedHtml = html_report.renderOverviewHtmlReport(
     overview,
     dumpDir: dumpA.path,
     embedImages: false,
-    htmlOutPath: '${htmlDir.path}/linked.html',
+    htmlOutPath: '${reportsDir.path}/linked.html',
   );
   _expect(!linkedHtml.contains('data:image/png;base64,'), 'linked mode should not embed base64 PNGs');
-  _expect(linkedHtml.contains('dump_a/pass_00_eid_20_EntityPass.png'), 'linked mode should emit relative PNG path');
+  _expect(linkedHtml.contains('../dump_a/pass_00_eid_20_EntityPass.png'), 'linked mode should emit sibling relative PNG path');
 
-  // Diff HTML with matched passes, slider, and heatmap.
+  // Diff HTML with matched passes, slider orientation, deduplicated base64, and crop-sidecar filtering.
+  File('${heatDir.path}/pass_00_heatmap_candidate_crop.png')
+      .writeAsBytesSync(_minimalPngBytes(64, 48));
   final candOverview = jsonDecode(jsonEncode(overview)) as Map<String, dynamic>;
   (candOverview['summary'] as Map<String, dynamic>)['draw_call_count'] = 3;
   ((candOverview['render_passes'] as List)[0] as Map<String, dynamic>)['draw_count'] = 3;
@@ -757,10 +796,14 @@ Future<void> _testHtmlReports(String frameDebugScript, Directory tmpDir) async {
     heatmapDir: heatDir.path,
   );
   _expect(diffHtml.contains('cmp-range'), 'diff HTML missing interactive slider control');
-  _expect(diffHtml.contains('Diff Heatmap'), 'diff HTML missing embedded heatmap panel');
+  _expect(diffHtml.contains('class="slider-base" alt="Baseline EntityPass" style="clip-path:inset(0 50% 0 0)"'), 'slider baseline must clip right side');
+  _expect(diffHtml.contains('class="slider-cand" alt="Candidate EntityPass" style="clip-path:inset(0 0 0 50%)"'), 'slider candidate must clip left side');
+  _expect(diffHtml.contains('Diff Heatmap (pass_00_heatmap.png)'), 'crop sidecar must not clobber heatmap');
   _expect(diffHtml.contains('MATCHED'), 'diff HTML missing matched pass badge');
+  final b64Matches = 'data:image/png;base64,'.allMatches(diffHtml).length;
+  _expect(b64Matches == 3, 'expected 3 base64 PNGs (base+cand+heatmap, no slider dupes), got $b64Matches');
 
-  // Pixel-history HTML with crosshair overlay at (18, 27).
+  // Pixel-history HTML with crosshair overlay at (18.5, 27.5) and multi-marker chain.
   final ph = <String, dynamic>{
     'schema_version': 1,
     'backend': 'renderdoc',
@@ -773,7 +816,7 @@ Future<void> _testHtmlReports(String frameDebugScript, Directory tmpDir) async {
       {
         'eid': 10,
         'name': 'vkCmdDraw()',
-        'markers': ['Intersect Clip'],
+        'markers': ['Root <Pass>', 'Intersect Clip'],
         'passed': false,
         'failed_reasons': {
           'scissor': false,
@@ -784,7 +827,7 @@ Future<void> _testHtmlReports(String frameDebugScript, Directory tmpDir) async {
           'shader_discard': false,
           'sample_masked': false,
         },
-        'pre_mod': {'rgba': [0.0, 0.0, 0.0, 0.0], 'depth': 1.0, 'stencil': 0},
+        'pre_mod': {'rgba': [0.0, 0.0, 0.0, 0.0], 'depth': null, 'stencil': null},
         'shader_out': {'rgba': [1.0, 0.0, 0.0, 1.0], 'depth': 0.5},
         'post_mod': {'rgba': [0.0, 0.0, 0.0, 0.0], 'depth': 1.0, 'stencil': 0},
       },
@@ -807,17 +850,21 @@ Future<void> _testHtmlReports(String frameDebugScript, Directory tmpDir) async {
   _expect(phHtml.contains('data-crosshair-x="18"'), 'pixel-history HTML missing crosshair x');
   _expect(phHtml.contains('data-crosshair-y="27"'), 'pixel-history HTML missing crosshair y');
   _expect(phHtml.contains('viewBox="0 0 64 48"'), 'pixel-history SVG viewBox should match PNG dimensions');
-  _expect(phHtml.contains('cx="18" cy="27"'), 'pixel-history crosshair reticle coordinates mismatch');
+  _expect(phHtml.contains('cx="18.5" cy="27.5"'), 'pixel-history crosshair reticle should center on pixel');
+  _expect(phHtml.contains('Root &lt;Pass&gt; &rsaquo; Intersect Clip'), 'multi-marker chain must not double-escape &rsaquo;');
+  _expect(!phHtml.contains('&amp;rsaquo;'), 'double-escaped &amp;rsaquo; found');
   _expect(phHtml.contains('stencil_test'), 'pixel-history HTML missing failed stencil_test badge');
   _expect(phHtml.contains('Swapchain &lt;RT&gt;'), 'pixel-history texture name must be escaped');
 
-  // CLI end-to-end: `report` subcommand on overview.json and pixel_history.json.
+  // CLI end-to-end: `report` subcommand, unrecognized JSON rejection, and missing --image failure.
   final ovJsonPath = '${htmlDir.path}/overview.json';
   final phJsonPath = '${htmlDir.path}/pixel_history.json';
+  final badJsonPath = '${htmlDir.path}/bad.json';
   final ovOutHtml = '${htmlDir.path}/overview.html';
   final phOutHtml = '${htmlDir.path}/pixel_history.html';
   File(ovJsonPath).writeAsStringSync(jsonEncode(overview));
   File(phJsonPath).writeAsStringSync(jsonEncode(ph));
+  File(badJsonPath).writeAsStringSync('{}');
 
   final ovProc = await Process.run(
     Platform.resolvedExecutable,
@@ -836,4 +883,16 @@ Future<void> _testHtmlReports(String frameDebugScript, Directory tmpDir) async {
     phProc.exitCode == 0 && File(phOutHtml).existsSync(),
     'CLI report pixel-history failed: ${phProc.stderr}',
   );
+
+  final badJsonProc = await Process.run(
+    Platform.resolvedExecutable,
+    [frameDebugScript, 'report', badJsonPath, '--html-out', '${htmlDir.path}/bad.html'],
+  );
+  _expect(badJsonProc.exitCode != 0, 'CLI report must reject unrecognized JSON');
+
+  final missingImgProc = await Process.run(
+    Platform.resolvedExecutable,
+    [frameDebugScript, 'report', phJsonPath, '--image', '${htmlDir.path}/nope.png', '--html-out', '${htmlDir.path}/nope.html'],
+  );
+  _expect(missingImgProc.exitCode != 0, 'CLI report must fail fast on nonexistent --image');
 }

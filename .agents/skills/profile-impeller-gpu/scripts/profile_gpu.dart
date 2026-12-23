@@ -895,6 +895,7 @@ Future<int> _handleSummarize(List<String> args) async {
     );
   }
 
+  _emitJson(summary, parsed.options['json-out']);
   final htmlOut = parsed.options['html-out'];
   if (htmlOut != null && htmlOut.isNotEmpty) {
     _writeHtmlOut(
@@ -905,7 +906,6 @@ Future<int> _handleSummarize(List<String> args) async {
       ),
     );
   }
-  _emitJson(summary, parsed.options['json-out']);
   return 0;
 }
 
@@ -938,6 +938,7 @@ Future<int> _handleDiff(List<String> args) async {
   );
 
   final diff = diffTraceSummaries(baseline, candidate);
+  _emitJson(diff, parsed.options['json-out']);
   final htmlOut = parsed.options['html-out'];
   if (htmlOut != null && htmlOut.isNotEmpty) {
     _writeHtmlOut(
@@ -948,7 +949,6 @@ Future<int> _handleDiff(List<String> args) async {
       ),
     );
   }
-  _emitJson(diff, parsed.options['json-out']);
   return 0;
 }
 
@@ -975,8 +975,12 @@ Future<int> _handleReport(List<String> args) async {
     throw StateError('Expected JSON object in $inputPath');
   }
 
-  final isDiff = decoded.containsKey('raster_frame_deltas') ||
-      decoded.containsKey('gpu_stage_summary_deltas');
+  final reportType = html_report.detectProfileReportType(decoded);
+  if (reportType == null) {
+    throw StateError(
+      'Unrecognized profile JSON in $inputPath: expected summarize or diff output.',
+    );
+  }
   final html = html_report.renderProfileHtmlReport(
     decoded,
     title: parsed.options['title'],
@@ -985,7 +989,7 @@ Future<int> _handleReport(List<String> args) async {
 
   _emitJson(<String, dynamic>{
     'schema_version': 1,
-    'report_type': isDiff ? 'diff' : 'summarize',
+    'report_type': reportType,
     'input_path': inputFile.absolute.path,
     'html_out': File(htmlOut).absolute.path,
   }, parsed.options['json-out']);

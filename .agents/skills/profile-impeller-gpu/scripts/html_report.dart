@@ -6,6 +6,8 @@
 
 import 'dart:math' as math;
 
+import 'trace_summary.dart' show isGpuFrequencyCounter;
+
 const double _budget60HzMs = 16.67;
 const double _budget120HzMs = 8.33;
 
@@ -81,27 +83,70 @@ String _fmtCounterValue(double value, String unit) {
   return unit.isEmpty ? formatted : '$formatted $unit';
 }
 
+String _fmtSignedCounterValue(double value, String unit) {
+  final sign = value > 0 ? '+' : '';
+  return '$sign${_fmtCounterValue(value, unit)}';
+}
+
 String _basename(String path) {
   if (path.isEmpty) return '(unknown)';
   final parts = path.split(RegExp(r'[/\\]')).where((p) => p.isNotEmpty).toList();
   return parts.isEmpty ? path : parts.last;
 }
 
-bool _isGpuFreqCounterName(String name) {
-  final lower = name.toLowerCase();
-  return lower.contains('gpufreq') ||
-      lower.contains('gpu_freq') ||
-      lower.contains('gpu freq') ||
-      lower.contains('gpu clock') ||
-      lower.contains('gpu_clock') ||
-      (lower.contains('gpu') && lower.contains('freq'));
+/// Detects whether [payload] is a `summarize` or `diff` `schema_version: 1`
+/// profile document, or returns `null` for unrecognized JSON shapes.
+String? detectProfileReportType(Map<String, dynamic> payload) {
+  if (payload.containsKey('raster_frame_deltas') ||
+      payload.containsKey('gpu_stage_summary_deltas')) {
+    return 'diff';
+  }
+  if (payload.containsKey('gpu_render_stages') ||
+      payload.containsKey('raster_frames')) {
+    return 'summarize';
+  }
+  return null;
 }
 
-/// Evaluates GPU clock stability from a `diff` document's `gpu_counter_deltas`.
+/// Evaluates GPU clock stability from a `diff` document's `dvfs` summary or
+/// `gpu_counter_deltas`.
 ///
 /// Returns a map with `status` (`'warning'`, `'critical'`, `'stable'`, or
-/// `'unknown'`) and frequency shift metadata when a frequency counter exists.
+/// `'unknown'`) and frequency shift metadata when both sides have positive
+/// frequency readings.
 Map<String, dynamic> analyzeDvfsStability(Map<String, dynamic> diff) {
+  final dvfsBlock = _asMap(diff['dvfs']);
+  if (dvfsBlock.isNotEmpty) {
+    final basePresent = dvfsBlock['baseline_present'] == true;
+    final candPresent = dvfsBlock['candidate_present'] == true;
+    final mean = _asMap(dvfsBlock['mean']);
+    final baseVal = _asDouble(mean['baseline']);
+    final candVal = _asDouble(mean['candidate']);
+    if (!basePresent || !candPresent || baseVal <= 0 || candVal <= 0) {
+      return <String, dynamic>{
+        'status': 'unknown',
+        'name': (dvfsBlock['name'] as String?) ?? 'gpufreq',
+        'unit': (dvfsBlock['unit'] as String?) ?? '',
+        'baseline_present': basePresent,
+        'candidate_present': candPresent,
+      };
+    }
+    final pct = ((candVal - baseVal) / baseVal) * 100.0;
+    final absPct = pct.abs();
+    final status = absPct >= 15.0
+        ? 'critical'
+        : (absPct >= 5.0 ? 'warning' : 'stable');
+    return <String, dynamic>{
+      'status': status,
+      'name': (dvfsBlock['name'] as String?) ?? 'gpufreq',
+      'unit': (dvfsBlock['unit'] as String?) ?? '',
+      'baseline': baseVal,
+      'candidate': candVal,
+      'delta': _asDouble(mean['delta']),
+      'pct_change': pct,
+    };
+  }
+
   final deltas = _asList(diff['gpu_counter_deltas']);
   Map<String, dynamic>? worst;
   double worstAbsPct = -1.0;
@@ -109,19 +154,18 @@ Map<String, dynamic> analyzeDvfsStability(Map<String, dynamic> diff) {
   for (final raw in deltas) {
     final item = _asMap(raw);
     final name = (item['name'] as String?) ?? '';
-    if (!_isGpuFreqCounterName(name)) continue;
+    final unit = (item['unit'] as String?) ?? '';
+    if (!isGpuFrequencyCounter(name, unit)) continue;
     final mean = _asMap(item['mean']);
     final baseVal = _asDouble(mean['baseline']);
     final candVal = _asDouble(mean['candidate']);
-    final rawPct = mean['pct_change'];
-    final pct = rawPct is num
-        ? rawPct.toDouble()
-        : (baseVal > 0 ? ((candVal - baseVal) / baseVal) * 100.0 : 0.0);
+    if (baseVal <= 0 || candVal <= 0) continue;
+    final pct = ((candVal - baseVal) / baseVal) * 100.0;
     if (pct.abs() > worstAbsPct) {
       worstAbsPct = pct.abs();
       worst = <String, dynamic>{
         'name': name,
-        'unit': (item['unit'] as String?) ?? '',
+        'unit': unit,
         'baseline': baseVal,
         'candidate': candVal,
         'delta': _asDouble(mean['delta']),
@@ -146,11 +190,17 @@ String renderProfileHtmlReport(
   Map<String, dynamic> payload, {
   String? title,
 }) {
-  if (payload.containsKey('raster_frame_deltas') ||
-      payload.containsKey('gpu_stage_summary_deltas')) {
+  final reportType = detectProfileReportType(payload);
+  if (reportType == 'diff') {
     return renderDiffHtmlReport(payload, title: title);
   }
-  return renderSummaryHtmlReport(payload, title: title);
+  if (reportType == 'summarize') {
+    return renderSummaryHtmlReport(payload, title: title);
+  }
+  throw FormatException(
+    'Unrecognized profile JSON: expected summarize (gpu_render_stages/raster_frames) '
+    'or diff (raster_frame_deltas/gpu_stage_summary_deltas) fields.',
+  );
 }
 
 /// Renders a self-contained HTML visual report for a `summarize` JSON document.
@@ -214,7 +264,9 @@ String renderSummaryHtmlReport(
       rasterCount > 0
           ? '${((jank16 / rasterCount) * 100).toStringAsFixed(1)}% at 60 Hz'
           : 'no raster frames',
-      accent: jank16 > 0 ? 'bad' : (jank8 > 0 ? 'warn' : 'good'),
+      accent: rasterCount == 0
+          ? 'neutral'
+          : (jank16 > 0 ? 'bad' : (jank8 > 0 ? 'warn' : 'good')),
     ))
     ..writeln(_kpiCard(
       'FrameTimeline Jank',
@@ -222,7 +274,7 @@ String renderSummaryHtmlReport(
       tlTotal > 0
           ? '${((tlJank / tlTotal) * 100).toStringAsFixed(1)}% janky'
           : 'no FrameTimeline data',
-      accent: tlJank > 0 ? 'bad' : 'good',
+      accent: tlTotal == 0 ? 'neutral' : (tlJank > 0 ? 'bad' : 'good'),
     ));
   if (freqCounter != null) {
     final unit = (freqCounter['unit'] as String?) ?? '';
@@ -252,16 +304,17 @@ String renderSummaryHtmlReport(
     ..writeln('<section class="card">')
     ..writeln('  <h2>GPU Render Stages</h2>')
     ..writeln(_renderBucketProportionBar(_asMap(gpu['buckets']), totalGpuMs))
-    ..writeln(_renderStageBarsSvg(_asMap(gpu['buckets']), _asList(gpu['stages'])))
+    ..writeln(_renderStageBarsSvg(_asList(gpu['stages'])))
     ..writeln('</section>');
 
   // Slowest slices / per-submission stacked breakdown
   final slowest = _asList(gpu['slowest_slices']);
-  if (slowest.isNotEmpty) {
+  final slowestSubs = _asList(gpu['slowest_submissions']);
+  if (slowest.isNotEmpty || slowestSubs.isNotEmpty) {
     body
       ..writeln('<section class="card">')
       ..writeln('  <h2>Top-Slowest GPU Work Breakdown</h2>')
-      ..writeln(_renderSlowestBreakdown(slowest))
+      ..writeln(_renderSlowestBreakdown(slowest, slowestSubs))
       ..writeln('</section>');
   }
 
@@ -322,14 +375,18 @@ String renderDiffHtmlReport(
 
   // KPI strip
   final totalGpuDelta = _asMap(stageSummary['total_gpu_ms']);
+  final rasterFramesDelta = _asMap(rasterDeltas['frame_count']);
   final rasterP50 = _asMap(rasterDeltas['p50_ms']);
   final rasterP90 = _asMap(rasterDeltas['p90_ms']);
   final rasterP99 = _asMap(rasterDeltas['p99_ms']);
   final jankDelta = _asMap(tlDeltas['jank_frames']);
+  final hasRaster = _asInt(rasterFramesDelta['baseline']) > 0 ||
+      _asInt(rasterFramesDelta['candidate']) > 0;
 
   body
     ..writeln('<section class="kpi-grid">')
     ..writeln(_deltaKpiCard('Total GPU Time', totalGpuDelta, unit: 'ms'))
+    ..writeln(_deltaKpiCard('1.raster Frames', rasterFramesDelta, unit: 'frames', neutralAccent: true))
     ..writeln(_deltaKpiCard('1.raster p50', rasterP50, unit: 'ms'))
     ..writeln(_deltaKpiCard('1.raster p90', rasterP90, unit: 'ms'))
     ..writeln(_deltaKpiCard('1.raster p99', rasterP99, unit: 'ms'))
@@ -339,16 +396,21 @@ String renderDiffHtmlReport(
   // Raster percentiles before/after SVG
   body
     ..writeln('<section class="card">')
-    ..writeln('  <h2>1.raster Frame Timing Deltas</h2>')
-    ..writeln('  <p class="subtitle">Baseline (slate) vs. Candidate (green = faster, red = slower). Dashed lines show 120 Hz and 60 Hz budgets.</p>')
-    ..writeln(_renderPairedDeltaSvg(<Map<String, dynamic>>[
-      {'label': 'mean', 'delta': _asMap(rasterDeltas['mean_ms'])},
-      {'label': 'p50', 'delta': rasterP50},
-      {'label': 'p90', 'delta': rasterP90},
-      {'label': 'p99', 'delta': rasterP99},
-      {'label': 'max', 'delta': _asMap(rasterDeltas['max_ms'])},
-    ]))
-    ..writeln('</section>');
+    ..writeln('  <h2>1.raster Frame Timing Deltas</h2>');
+  if (hasRaster) {
+    body
+      ..writeln('  <p class="subtitle">Baseline (slate) vs. Candidate (green = faster, red = slower). Dashed lines show 120 Hz and 60 Hz budgets.</p>')
+      ..writeln(_renderPairedDeltaSvg(<Map<String, dynamic>>[
+        {'label': 'mean', 'delta': _asMap(rasterDeltas['mean_ms'])},
+        {'label': 'p50', 'delta': rasterP50},
+        {'label': 'p90', 'delta': rasterP90},
+        {'label': 'p99', 'delta': rasterP99},
+        {'label': 'max', 'delta': _asMap(rasterDeltas['max_ms'])},
+      ]));
+  } else {
+    body.writeln('  <p class="empty">No 1.raster frame slices recorded in baseline or candidate.</p>');
+  }
+  body.writeln('</section>');
 
   // GPU Render Stage bucket deltas
   final bucketDeltas = _asMap(stageSummary['buckets']);
@@ -411,13 +473,16 @@ String renderDiffHtmlReport(
 }
 
 Map<String, dynamic>? _findFreqCounter(List<dynamic> counters) {
+  Map<String, dynamic>? fallback;
   for (final raw in counters) {
     final c = _asMap(raw);
-    if (_isGpuFreqCounterName((c['name'] as String?) ?? '')) {
-      return c;
-    }
+    final name = (c['name'] as String?) ?? '';
+    final unit = (c['unit'] as String?) ?? '';
+    if (!isGpuFrequencyCounter(name, unit)) continue;
+    if (name.toLowerCase().contains('gpufreq')) return c;
+    fallback ??= c;
   }
-  return null;
+  return fallback;
 }
 
 String _budgetAccent(double ms) {
@@ -445,13 +510,15 @@ String _deltaKpiCard(
   String label,
   Map<String, dynamic> deltaMap, {
   required String unit,
+  bool neutralAccent = false,
 }) {
   final baseVal = _asDouble(deltaMap['baseline']);
   final candVal = _asDouble(deltaMap['candidate']);
   final deltaVal = _asDouble(deltaMap['delta']);
   final rawPct = deltaMap['pct_change'];
   final pct = rawPct is num ? rawPct.toDouble() : null;
-  final accent = deltaVal == 0
+  final missingSide = (baseVal == 0 && candVal > 0) || (candVal == 0 && baseVal > 0);
+  final accent = (neutralAccent || deltaVal == 0 || (unit == 'ms' && missingSide))
       ? 'neutral'
       : (deltaVal < 0 ? 'good' : 'bad');
 
@@ -467,9 +534,14 @@ String _deltaKpiCard(
 String _renderDvfsBanner(Map<String, dynamic> dvfs) {
   final status = (dvfs['status'] as String?) ?? 'unknown';
   if (status == 'unknown') {
+    final hasOneSide = dvfs.containsKey('baseline_present') ||
+        dvfs.containsKey('candidate_present');
+    final msg = hasOneSide
+        ? '<code>${escapeHtml(dvfs['name'] ?? 'gpufreq')}</code> was only recorded on one side of this diff, so GPU clock stability could not be verified.'
+        : 'No <code>gpufreq</code> counter was recorded in this diff. Lock GPU clocks or enable GPU frequency counters for high-confidence A/B comparisons.';
     return '''
 <div class="banner banner-neutral" data-dvfs-status="unknown">
-  <strong>DVFS / GPU Clock Stability:</strong> No <code>gpufreq</code> counter was recorded in this diff. Lock GPU clocks or enable GPU frequency counters for high-confidence A/B comparisons.
+  <strong>DVFS / GPU Clock Stability:</strong> $msg
 </div>''';
   }
 
@@ -521,18 +593,19 @@ String _renderPercentileSvg(
     return '<p class="empty">No frame timing slices were found in this trace.</p>';
   }
 
-  var maxVal = _budget60HzMs * 1.15;
+  var maxData = _budget60HzMs;
   for (final r in rows) {
     final v = r['value'] as double;
-    if (v > maxVal) maxVal = v * 1.12;
+    if (v > maxData) maxData = v;
   }
+  final maxVal = maxData * 1.15;
 
   const width = 760.0;
   const labelW = 160.0;
   const valueW = 84.0;
   const chartW = width - labelW - valueW;
   const rowH = 26.0;
-  const topPad = 24.0;
+  const topPad = 32.0;
   const bottomPad = 18.0;
   final height = topPad + rows.length * rowH + bottomPad;
 
@@ -544,14 +617,17 @@ String _renderPercentileSvg(
       'role="img" aria-label="Frame percentile durations compared to 120 Hz and 60 Hz budgets">',
     );
 
-  // Reference budget lines
+  // Reference budget lines (stagger labels vertically when close)
   final x8 = xOf(_budget120HzMs);
   final x16 = xOf(_budget60HzMs);
+  final tightBudgetLabels = (x16 - x8) < 95.0;
+  final y120Text = tightBudgetLabels ? 12 : 16;
+  final y60Text = tightBudgetLabels ? 24 : 16;
   sb
     ..writeln('  <line x1="${x8.toStringAsFixed(1)}" y1="$topPad" x2="${x8.toStringAsFixed(1)}" y2="${(height - bottomPad).toStringAsFixed(1)}" class="ref-line ref-120"/>')
-    ..writeln('  <text x="${x8.toStringAsFixed(1)}" y="14" text-anchor="middle" class="ref-label ref-120-text">120 Hz (8.33 ms)</text>')
+    ..writeln('  <text x="${x8.toStringAsFixed(1)}" y="$y120Text" text-anchor="middle" class="ref-label ref-120-text">120 Hz (8.33 ms)</text>')
     ..writeln('  <line x1="${x16.toStringAsFixed(1)}" y1="$topPad" x2="${x16.toStringAsFixed(1)}" y2="${(height - bottomPad).toStringAsFixed(1)}" class="ref-line ref-60"/>')
-    ..writeln('  <text x="${x16.toStringAsFixed(1)}" y="14" text-anchor="middle" class="ref-label ref-60-text">60 Hz (16.67 ms)</text>');
+    ..writeln('  <text x="${x16.toStringAsFixed(1)}" y="$y60Text" text-anchor="middle" class="ref-label ref-60-text">60 Hz (16.67 ms)</text>');
 
   for (var i = 0; i < rows.length; i++) {
     final row = rows[i];
@@ -605,25 +681,23 @@ String _renderBucketProportionBar(
   return sb.toString();
 }
 
-String _renderStageBarsSvg(
-  Map<String, dynamic> buckets,
-  List<dynamic> stages,
-) {
+String _renderStageBarsSvg(List<dynamic> stages) {
   if (stages.isEmpty) return '';
 
-  var maxVal = _budget60HzMs * 1.05;
+  var maxData = _budget60HzMs;
   for (final raw in stages) {
     final s = _asMap(raw);
-    final p99 = _asDouble(s['p99_ms']);
-    if (p99 > maxVal) maxVal = p99 * 1.12;
+    maxData = math.max(maxData, _asDouble(s['p99_ms']));
+    maxData = math.max(maxData, _asDouble(s['mean_ms']));
   }
+  final maxVal = maxData * 1.12;
 
   const width = 760.0;
   const labelW = 190.0;
-  const valueW = 130.0;
+  const valueW = 140.0;
   const chartW = width - labelW - valueW;
   const rowH = 30.0;
-  const topPad = 24.0;
+  const topPad = 32.0;
   const bottomPad = 14.0;
   final height = topPad + stages.length * rowH + bottomPad;
 
@@ -637,11 +711,12 @@ String _renderStageBarsSvg(
 
   final x8 = xOf(_budget120HzMs);
   final x16 = xOf(_budget60HzMs);
+  final tight = (x16 - x8) < 60.0;
   sb
     ..writeln('  <line x1="${x8.toStringAsFixed(1)}" y1="$topPad" x2="${x8.toStringAsFixed(1)}" y2="${(height - bottomPad).toStringAsFixed(1)}" class="ref-line ref-120"/>')
-    ..writeln('  <text x="${x8.toStringAsFixed(1)}" y="14" text-anchor="middle" class="ref-label ref-120-text">8.33 ms</text>')
+    ..writeln('  <text x="${x8.toStringAsFixed(1)}" y="${tight ? 12 : 16}" text-anchor="middle" class="ref-label ref-120-text">8.33 ms</text>')
     ..writeln('  <line x1="${x16.toStringAsFixed(1)}" y1="$topPad" x2="${x16.toStringAsFixed(1)}" y2="${(height - bottomPad).toStringAsFixed(1)}" class="ref-line ref-60"/>')
-    ..writeln('  <text x="${x16.toStringAsFixed(1)}" y="14" text-anchor="middle" class="ref-label ref-60-text">16.67 ms</text>');
+    ..writeln('  <text x="${x16.toStringAsFixed(1)}" y="${tight ? 24 : 16}" text-anchor="middle" class="ref-label ref-60-text">16.67 ms</text>');
 
   for (var i = 0; i < stages.length; i++) {
     final s = _asMap(stages[i]);
@@ -654,65 +729,95 @@ String _renderStageBarsSvg(
 
     final y = topPad + i * rowH;
     final meanW = math.max(2.0, (meanMs / maxVal) * chartW);
-    final p99W = math.max(meanW, (p99Ms / maxVal) * chartW);
+    final p99W = math.max(2.0, (p99Ms / maxVal) * chartW);
+    final fullLabel = '$name (n=$count)';
+    final shortLabel = fullLabel.length > 26
+        ? '${fullLabel.substring(0, 23)}...'
+        : fullLabel;
 
     sb
-      ..writeln('  <text x="${(labelW - 10).toStringAsFixed(1)}" y="${(y + 18).toStringAsFixed(1)}" text-anchor="end" class="axis-label">${escapeHtml('$name (n=$count)')}</text>')
+      ..writeln('  <text x="${(labelW - 10).toStringAsFixed(1)}" y="${(y + 18).toStringAsFixed(1)}" text-anchor="end" class="axis-label"><title>${escapeHtml(fullLabel)}</title>${escapeHtml(shortLabel)}</text>')
       ..writeln('  <rect x="${labelW.toStringAsFixed(1)}" y="${(y + 6).toStringAsFixed(1)}" width="${p99W.toStringAsFixed(1)}" height="14" rx="3" fill="$color" opacity="0.28"/>')
       ..writeln('  <rect x="${labelW.toStringAsFixed(1)}" y="${(y + 6).toStringAsFixed(1)}" width="${meanW.toStringAsFixed(1)}" height="14" rx="3" fill="$color"/>')
-      ..writeln('  <text x="${(labelW + p99W + 6).toStringAsFixed(1)}" y="${(y + 18).toStringAsFixed(1)}" class="val-label">avg ${meanMs.toStringAsFixed(2)} / p99 ${p99Ms.toStringAsFixed(2)} ms</text>');
+      ..writeln('  <text x="${(labelW + math.max(meanW, p99W) + 6).toStringAsFixed(1)}" y="${(y + 18).toStringAsFixed(1)}" class="val-label">avg ${meanMs.toStringAsFixed(2)} / p99 ${p99Ms.toStringAsFixed(2)} ms</text>');
   }
 
   sb.writeln('</svg>');
   return sb.toString();
 }
 
-String _renderSlowestBreakdown(List<dynamic> slowest) {
+String _renderSlowestBreakdown(
+  List<dynamic> slowest,
+  List<dynamic> slowestSubmissions,
+) {
   final sb = StringBuffer();
 
-  // Group slices by submission_id when available to show stacked per-submission
-  // stage breakdowns so binning-, render-, or blit-bound submissions stand out.
+  // Prefer complete per-submission totals aggregated across all slices in
+  // trace_summary.dart; fall back to grouping slowest_slices for legacy JSON.
   final bySub = <String, Map<String, double>>{};
   final subTotals = <String, double>{};
-  for (final raw in slowest) {
-    final s = _asMap(raw);
-    final subId = s['submission_id'];
-    if (subId == null || subId.toString().isEmpty) continue;
-    final key = 'Submission #$subId';
-    final bucket = (s['bucket'] as String?) ?? 'other';
-    final dur = _asDouble(s['dur_ms']);
-    bySub.putIfAbsent(key, () => <String, double>{});
-    bySub[key]![bucket] = (bySub[key]![bucket] ?? 0.0) + dur;
-    subTotals[key] = (subTotals[key] ?? 0.0) + dur;
+  var fromSubsetOnly = false;
+
+  if (slowestSubmissions.isNotEmpty) {
+    for (final raw in slowestSubmissions) {
+      final sub = _asMap(raw);
+      final subId = sub['submission_id'];
+      if (subId == null || subId.toString().isEmpty) continue;
+      final key = 'Submission #$subId';
+      final bMap = _asMap(sub['buckets']);
+      bySub[key] = <String, double>{
+        for (final entry in bMap.entries) entry.key: _asDouble(entry.value),
+      };
+      subTotals[key] = _asDouble(sub['total_ms']);
+    }
+  } else {
+    fromSubsetOnly = true;
+    for (final raw in slowest) {
+      final s = _asMap(raw);
+      final subId = s['submission_id'];
+      if (subId == null || subId.toString().isEmpty) continue;
+      final key = 'Submission #$subId';
+      final bucket = (s['bucket'] as String?) ?? 'other';
+      final dur = _asDouble(s['dur_ms']);
+      bySub.putIfAbsent(key, () => <String, double>{});
+      bySub[key]![bucket] = (bySub[key]![bucket] ?? 0.0) + dur;
+      subTotals[key] = (subTotals[key] ?? 0.0) + dur;
+    }
   }
 
   if (bySub.isNotEmpty) {
     final sortedSubs = subTotals.keys.toList()
       ..sort((a, b) => subTotals[b]!.compareTo(subTotals[a]!));
-    final maxSub = math.max(_budget60HzMs, subTotals[sortedSubs.first]! * 1.12);
+    final maxSub = math.max(_budget60HzMs, subTotals[sortedSubs.first]!) * 1.12;
     const width = 760.0;
     const labelW = 140.0;
     const valueW = 90.0;
     const chartW = width - labelW - valueW;
     const rowH = 26.0;
-    const topPad = 24.0;
+    const topPad = 32.0;
     const bottomPad = 12.0;
     final height = topPad + sortedSubs.length * rowH + bottomPad;
 
     double xOf(double ms) => labelW + (ms / maxSub) * chartW;
     final x8 = xOf(_budget120HzMs);
     final x16 = xOf(_budget60HzMs);
+    final tight = (x16 - x8) < 60.0;
 
+    sb.writeln('  <h3>Stacked Stage Durations by Submission</h3>');
+    if (fromSubsetOnly) {
+      sb.writeln(
+        '  <p class="subtitle">Aggregated from the top slowest_slices subset only; shorter slices in the same submission may not appear.</p>',
+      );
+    }
     sb
-      ..writeln('  <h3>Stacked Stage Durations by Submission</h3>')
       ..writeln(
         '  <svg class="chart-svg" viewBox="0 0 ${width.toInt()} ${height.toInt()}" '
         'role="img" aria-label="Stacked GPU stage durations per submission">',
       )
       ..writeln('    <line x1="${x8.toStringAsFixed(1)}" y1="$topPad" x2="${x8.toStringAsFixed(1)}" y2="${(height - bottomPad).toStringAsFixed(1)}" class="ref-line ref-120"/>')
-      ..writeln('    <text x="${x8.toStringAsFixed(1)}" y="14" text-anchor="middle" class="ref-label ref-120-text">8.33 ms</text>')
+      ..writeln('    <text x="${x8.toStringAsFixed(1)}" y="${tight ? 12 : 16}" text-anchor="middle" class="ref-label ref-120-text">8.33 ms</text>')
       ..writeln('    <line x1="${x16.toStringAsFixed(1)}" y1="$topPad" x2="${x16.toStringAsFixed(1)}" y2="${(height - bottomPad).toStringAsFixed(1)}" class="ref-line ref-60"/>')
-      ..writeln('    <text x="${x16.toStringAsFixed(1)}" y="14" text-anchor="middle" class="ref-label ref-60-text">16.67 ms</text>');
+      ..writeln('    <text x="${x16.toStringAsFixed(1)}" y="${tight ? 24 : 16}" text-anchor="middle" class="ref-label ref-60-text">16.67 ms</text>');
 
     for (var i = 0; i < sortedSubs.length; i++) {
       final sub = sortedSubs[i];
@@ -808,7 +913,7 @@ String _renderCountersTable(List<dynamic> counters) {
     final c = _asMap(raw);
     final name = (c['name'] as String?) ?? '';
     final unit = (c['unit'] as String?) ?? '';
-    final rowClass = _isGpuFreqCounterName(name) ? ' class="highlight-row"' : '';
+    final rowClass = isGpuFrequencyCounter(name, unit) ? ' class="highlight-row"' : '';
     sb.writeln(
       '      <tr$rowClass>'
       '<td>${escapeHtml(name)}</td>'
@@ -826,12 +931,13 @@ String _renderCountersTable(List<dynamic> counters) {
 }
 
 String _renderPairedDeltaSvg(List<Map<String, dynamic>> items) {
-  var maxVal = _budget60HzMs * 1.1;
+  var maxData = _budget60HzMs;
   for (final item in items) {
     final d = _asMap(item['delta']);
-    maxVal = math.max(maxVal, _asDouble(d['baseline']) * 1.12);
-    maxVal = math.max(maxVal, _asDouble(d['candidate']) * 1.12);
+    maxData = math.max(maxData, _asDouble(d['baseline']));
+    maxData = math.max(maxData, _asDouble(d['candidate']));
   }
+  final maxVal = maxData * 1.12;
 
   const width = 760.0;
   const labelW = 90.0;
@@ -1024,14 +1130,14 @@ String _renderCounterDeltaTable(List<dynamic> counterDeltas) {
     final pct = meanD['pct_change'] is num
         ? (meanD['pct_change'] as num).toDouble()
         : null;
-    final rowClass = _isGpuFreqCounterName(name) ? ' class="highlight-row"' : '';
+    final rowClass = isGpuFrequencyCounter(name, unit) ? ' class="highlight-row"' : '';
     sb.writeln(
       '      <tr$rowClass>'
       '<td>${escapeHtml(name)}</td>'
       '<td class="num">${escapeHtml(_fmtCounterValue(_asDouble(meanD['baseline']), unit))}</td>'
       '<td class="num">${escapeHtml(_fmtCounterValue(_asDouble(meanD['candidate']), unit))}</td>'
-      '<td class="num">${escapeHtml('${_fmtCounterValue(_asDouble(meanD['delta']), unit)} (${_fmtSignedPct(pct)})')}</td>'
-      '<td class="num">${escapeHtml(_fmtCounterValue(_asDouble(maxD['delta']), unit))}</td>'
+      '<td class="num">${escapeHtml('${_fmtSignedCounterValue(_asDouble(meanD['delta']), unit)} (${_fmtSignedPct(pct)})')}</td>'
+      '<td class="num">${escapeHtml(_fmtSignedCounterValue(_asDouble(maxD['delta']), unit))}</td>'
       '</tr>',
     );
   }

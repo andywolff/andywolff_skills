@@ -55,11 +55,18 @@ String _fmtSignedBytes(int delta) {
 }
 
 /// Reads width and height from a PNG IHDR header without external packages.
+///
+/// Validates the 8-byte PNG signature, the 13-byte IHDR chunk length and type,
+/// and the PNG 31-bit dimension bounds (`1..0x7FFFFFFF`).
 ({int width, int height})? readPngDimensions(List<int> bytes) {
   if (bytes.length < 24) return null;
-  const sig = <int>[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
-  for (var i = 0; i < sig.length; i++) {
-    if (bytes[i] != sig[i]) return null;
+  const header = <int>[
+    0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, // PNG signature
+    0x00, 0x00, 0x00, 0x0D, // IHDR length (13)
+    0x49, 0x48, 0x44, 0x52, // 'IHDR'
+  ];
+  for (var i = 0; i < header.length; i++) {
+    if (bytes[i] != header[i]) return null;
   }
   final width = (bytes[16] << 24) |
       (bytes[17] << 16) |
@@ -69,44 +76,89 @@ String _fmtSignedBytes(int delta) {
       (bytes[21] << 16) |
       (bytes[22] << 8) |
       bytes[23];
-  if (width <= 0 || height <= 0) return null;
+  if (width <= 0 || width > 0x7FFFFFFF || height <= 0 || height > 0x7FFFFFFF) {
+    return null;
+  }
   return (width: width, height: height);
 }
 
-({String src, int? width, int? height})? _resolveImage(
+List<int> _readFileHeaderBytes(File file, int count) {
+  final raf = file.openSync(mode: FileMode.read);
+  try {
+    return raf.readSync(count);
+  } finally {
+    raf.closeSync();
+  }
+}
+
+({String src, int width, int height})? _resolveImage(
   String? pngPath, {
   required bool embedImages,
   String? htmlOutPath,
 }) {
   if (pngPath == null || pngPath.isEmpty) return null;
+  if (!pngPath.toLowerCase().endsWith('.png')) return null;
   final file = File(pngPath);
   if (!file.existsSync()) return null;
-  final bytes = file.readAsBytesSync();
-  final dims = readPngDimensions(bytes);
+
   if (embedImages) {
+    final bytes = file.readAsBytesSync();
+    final dims = readPngDimensions(bytes);
+    if (dims == null) return null;
     return (
       src: 'data:image/png;base64,${base64Encode(bytes)}',
-      width: dims?.width,
-      height: dims?.height,
+      width: dims.width,
+      height: dims.height,
     );
   }
-  final resolved = _relativeOrAbsolutePath(file.absolute.path, htmlOutPath);
+
+  final headerBytes = _readFileHeaderBytes(file, 24);
+  final dims = readPngDimensions(headerBytes);
+  if (dims == null) return null;
+  final src = _relativeOrFileUri(file.absolute.path, htmlOutPath);
   return (
-    src: Uri.file(resolved, windows: Platform.isWindows).path,
-    width: dims?.width,
-    height: dims?.height,
+    src: src,
+    width: dims.width,
+    height: dims.height,
   );
 }
 
-String _relativeOrAbsolutePath(String targetAbs, String? htmlOutPath) {
-  if (htmlOutPath == null || htmlOutPath.isEmpty) return targetAbs;
-  final outDir = File(htmlOutPath).absolute.parent.path;
-  final sep = Platform.pathSeparator;
-  final prefix = outDir.endsWith(sep) ? outDir : '$outDir$sep';
-  if (targetAbs.startsWith(prefix)) {
-    return targetAbs.substring(prefix.length).replaceAll('\\', '/');
+String _normalizePath(String path) =>
+    Uri.file(File(path).absolute.path, windows: Platform.isWindows)
+        .normalizePath()
+        .toFilePath(windows: Platform.isWindows);
+
+String _relativeOrFileUri(String targetAbs, String? htmlOutPath) {
+  final targetUri =
+      Uri.file(targetAbs, windows: Platform.isWindows).normalizePath();
+  if (htmlOutPath == null || htmlOutPath.isEmpty) {
+    return targetUri.toString();
   }
-  return targetAbs.replaceAll('\\', '/');
+  final outDirUri = Uri.directory(
+    File(htmlOutPath).absolute.parent.path,
+    windows: Platform.isWindows,
+  ).normalizePath();
+
+  // Compute relative POSIX segments when both share the same root/drive.
+  final fromSegs = outDirUri.pathSegments.where((s) => s.isNotEmpty).toList();
+  final toSegs = targetUri.pathSegments.where((s) => s.isNotEmpty).toList();
+  if (Platform.isWindows &&
+      (fromSegs.isEmpty ||
+          toSegs.isEmpty ||
+          fromSegs.first.toLowerCase() != toSegs.first.toLowerCase())) {
+    return targetUri.toString();
+  }
+  var common = 0;
+  while (common < fromSegs.length &&
+      common < toSegs.length &&
+      fromSegs[common] == toSegs[common]) {
+    common++;
+  }
+  final relSegs = <String>[
+    for (var i = common; i < fromSegs.length; i++) '..',
+    ...toSegs.sublist(common),
+  ];
+  return Uri(pathSegments: relSegs).toString();
 }
 
 /// Lists PNG files in [dirPath] sorted deterministically by basename.
@@ -117,15 +169,16 @@ List<String> _listPngsInDir(String? dirPath) {
   final files = <String>[];
   for (final entity in dir.listSync()) {
     if (entity is File && entity.path.toLowerCase().endsWith('.png')) {
-      files.add(entity.absolute.path);
+      files.add(_normalizePath(entity.path));
     }
   }
   files.sort((a, b) => _basename(a).compareTo(_basename(b)));
   return files;
 }
 
-/// Detects the schema type of a `debug-impeller-frames` JSON document.
-String detectReportType(Map<String, dynamic> payload) {
+/// Detects the schema type of a `debug-impeller-frames` JSON document, or
+/// returns `null` if the object does not match any supported schema.
+String? detectReportType(Map<String, dynamic> payload) {
   if (payload.containsKey('events') &&
       payload.containsKey('x') &&
       payload.containsKey('y')) {
@@ -137,7 +190,10 @@ String detectReportType(Map<String, dynamic> payload) {
   if (payload.containsKey('exported')) {
     return 'dump';
   }
-  return 'overview';
+  if (payload.containsKey('render_passes') || payload.containsKey('summary')) {
+    return 'overview';
+  }
+  return null;
 }
 
 /// Auto-detects the payload type and renders the corresponding HTML report.
@@ -153,7 +209,8 @@ String renderFrameHtmlReport(
   bool embedImages = true,
   String? htmlOutPath,
 }) {
-  switch (detectReportType(payload)) {
+  final reportType = detectReportType(payload);
+  switch (reportType) {
     case 'pixel-history':
       return renderPixelHistoryHtmlReport(
         payload,
@@ -179,7 +236,7 @@ String renderFrameHtmlReport(
         embedImages: embedImages,
         htmlOutPath: htmlOutPath,
       );
-    default:
+    case 'overview':
       return renderOverviewHtmlReport(
         payload,
         dumpDir: dumpDir,
@@ -187,6 +244,11 @@ String renderFrameHtmlReport(
         title: title,
         embedImages: embedImages,
         htmlOutPath: htmlOutPath,
+      );
+    default:
+      throw FormatException(
+        'Unrecognized frame debug JSON: expected overview, dump, diff, or '
+        'pixel-history schema_version: 1 document.',
       );
   }
 }
@@ -222,38 +284,48 @@ String renderOverviewHtmlReport(
     if (name.isNotEmpty) texByName[name] = t;
   }
 
-  // Index available PNGs from dumpJson and/or dumpDir.
+  // Index available PNGs from dumpJson and/or dumpDir (supporting RenderDoc
+  // `pass_NN_eid_YY_*` and Metal `pass_NN_clear_only_*` filenames).
   final pngByEid = <int, String>{};
   final pngByPassIndex = <int, String>{};
   final matchedPngs = <String>{};
+  final passIndexRe = RegExp(r'^pass_(\d+)_(?:eid_(\d+)|clear_only)');
+  final eidOnlyRe = RegExp(r'^(?:final_)?eid_(\d+)');
+
+  void indexPngPath(String rawPath, {int? explicitEid}) {
+    final norm = _normalizePath(rawPath);
+    if (explicitEid != null && explicitEid > 0) {
+      pngByEid.putIfAbsent(explicitEid, () => norm);
+    }
+    final base = _basename(norm);
+    final mPass = passIndexRe.firstMatch(base);
+    if (mPass != null) {
+      final pIdx = int.tryParse(mPass.group(1)!);
+      final eidStr = mPass.group(2);
+      final eid = eidStr != null ? int.tryParse(eidStr) : null;
+      if (pIdx != null) pngByPassIndex.putIfAbsent(pIdx, () => norm);
+      if (eid != null && eid > 0) pngByEid.putIfAbsent(eid, () => norm);
+      return;
+    }
+    final mEid = eidOnlyRe.firstMatch(base);
+    if (mEid != null) {
+      final eid = int.tryParse(mEid.group(1)!);
+      if (eid != null && eid > 0) pngByEid.putIfAbsent(eid, () => norm);
+    }
+  }
 
   for (final raw in _asList(dumpJson?['exported'])) {
     final item = _asMap(raw);
     if (item['saved'] == false) continue;
     final p = (item['png_path'] as String?) ?? '';
     if (p.isEmpty || !File(p).existsSync()) continue;
-    final eid = _asInt(item['eid']);
-    if (eid > 0) pngByEid.putIfAbsent(eid, () => p);
+    final rawEid = item['eid'];
+    indexPngPath(p, explicitEid: rawEid is num ? rawEid.toInt() : null);
   }
 
-  final passIndexRe = RegExp(r'^pass_(\d+)_eid_(\d+)');
-  final eidOnlyRe = RegExp(r'^(?:final_)?eid_(\d+)');
   final dirPngs = _listPngsInDir(dumpDir);
   for (final png in dirPngs) {
-    final base = _basename(png);
-    final mPass = passIndexRe.firstMatch(base);
-    if (mPass != null) {
-      final pIdx = int.tryParse(mPass.group(1)!);
-      final eid = int.tryParse(mPass.group(2)!);
-      if (pIdx != null) pngByPassIndex.putIfAbsent(pIdx, () => png);
-      if (eid != null) pngByEid.putIfAbsent(eid, () => png);
-      continue;
-    }
-    final mEid = eidOnlyRe.firstMatch(base);
-    if (mEid != null) {
-      final eid = int.tryParse(mEid.group(1)!);
-      if (eid != null) pngByEid.putIfAbsent(eid, () => png);
-    }
+    indexPngPath(png);
   }
 
   final body = StringBuffer()
@@ -311,8 +383,8 @@ String renderOverviewHtmlReport(
       texInfo ??= texByName[label];
 
       final resFormat = _formatTextureMeta(texInfo);
-      final pngPath = pngByEid[lastDrawEid] ??
-          pngByEid[endEid] ??
+      final pngPath = (lastDrawEid > 0 ? pngByEid[lastDrawEid] : null) ??
+          (endEid > 0 ? pngByEid[endEid] : null) ??
           pngByPassIndex[passIndex];
       if (pngPath != null) matchedPngs.add(pngPath);
       final img = _resolveImage(
@@ -448,19 +520,21 @@ String renderDumpHtmlReport(
     body.writeln('  <div class="filmstrip">');
     for (var i = 0; i < exported.length; i++) {
       final item = _asMap(exported[i]);
-      final eid = _asInt(item['eid']);
+      final saved = item['saved'] != false;
+      final rawEid = item['eid'];
+      final eidLabel = rawEid is num ? 'EID ${rawEid.toInt()}' : 'EID n/a';
       final rtIdx = _asInt(item['rt_index']);
       final texName = (item['texture_name'] as String?) ?? 'RT$rtIdx';
       final pngPath = (item['png_path'] as String?) ?? '';
-      final img = _resolveImage(
-        pngPath,
-        embedImages: embedImages,
-        htmlOutPath: htmlOutPath,
-      );
-      final dimsStr = (img?.width != null && img?.height != null)
-          ? '${img!.width}x${img.height}'
-          : '';
-      final caption = 'EID $eid (RT$rtIdx) — $texName${dimsStr.isNotEmpty ? ' — $dimsStr' : ''}';
+      final img = saved
+          ? _resolveImage(
+              pngPath,
+              embedImages: embedImages,
+              htmlOutPath: htmlOutPath,
+            )
+          : null;
+      final dimsStr = img != null ? '${img.width}x${img.height}' : '';
+      final caption = '$eidLabel (RT$rtIdx) — $texName${dimsStr.isNotEmpty ? ' — $dimsStr' : ''}';
       body
         ..writeln('    <article class="pass-card">')
         ..writeln('      <div class="pass-head">')
@@ -468,7 +542,7 @@ String renderDumpHtmlReport(
         ..writeln('        <strong class="pass-label" title="${escapeHtml(texName)}">${escapeHtml(texName)}</strong>')
         ..writeln('      </div>')
         ..writeln('      <div class="pass-meta">')
-        ..writeln('        <span>EID $eid</span>')
+        ..writeln('        <span>${escapeHtml(eidLabel)}</span>')
         ..writeln('        <span>RT$rtIdx</span>');
       if (dimsStr.isNotEmpty) {
         body.writeln('        <span>${escapeHtml(dimsStr)}</span>');
@@ -479,8 +553,10 @@ String renderDumpHtmlReport(
           ..writeln('      <div class="checker-box zoom-trigger" role="button" tabindex="0" data-zoom-caption="${escapeHtml(caption)}">')
           ..writeln('        <img src="${escapeHtml(img.src)}" alt="${escapeHtml(texName)}" loading="lazy">')
           ..writeln('      </div>');
+      } else if (!saved) {
+        body.writeln('      <div class="no-img">Attachment export failed (saved: false)</div>');
       } else {
-        body.writeln('      <div class="no-img">PNG missing at ${escapeHtml(_basename(pngPath))}</div>');
+        body.writeln('      <div class="no-img">PNG missing or invalid at ${escapeHtml(_basename(pngPath))}</div>');
       }
       body.writeln('    </article>');
     }
@@ -672,22 +748,35 @@ String renderPixelHistoryHtmlReport(
     ..writeln('  <h2>Target Attachment Crosshair ($x, $y)</h2>');
 
   if (img != null) {
-    final imgW = img.width ?? math.max(x + 64, 512);
-    final imgH = img.height ?? math.max(y + 64, 512);
-    final radius = math.max(6.0, math.min(imgW, imgH) * 0.015);
-    final strokeW = math.max(1.0, math.min(imgW, imgH) * 0.0025);
-    final labelX = (x + radius + 8 + 90 < imgW) ? x + radius + 8 : math.max(4.0, x - radius - 92);
-    final labelY = (y - 12 > 18) ? y - 10.0 : y + radius + 18;
+    final imgW = img.width;
+    final imgH = img.height;
+    final minDim = math.min(imgW, imgH).toDouble();
+    final cx = x + 0.5;
+    final cy = y + 0.5;
+    final radius = math.max(2.5, minDim * 0.02);
+    final strokeW = math.max(0.75, minDim * 0.003);
+    final dashA = (strokeW * 4.0).toStringAsFixed(1);
+    final dashB = (strokeW * 2.5).toStringAsFixed(1);
+    final fontSize = math.max(6.0, minDim * 0.032).clamp(6.0, 28.0);
+    final labelText = '($x, $y)';
+    final boxW = math.min(imgW - 4.0, labelText.length * fontSize * 0.65 + fontSize * 0.8);
+    final boxH = fontSize * 1.5;
+    final labelX = (cx + radius + fontSize * 0.5 + boxW < imgW)
+        ? cx + radius + fontSize * 0.5
+        : math.max(2.0, cx - radius - fontSize * 0.5 - boxW);
+    final labelY = (cy - boxH - 4.0 > 0)
+        ? cy - boxH - 4.0
+        : math.min(imgH - boxH - 2.0, cy + radius + 4.0);
     body
       ..writeln('  <p class="subtitle">Attachment dimensions: ${imgW}x$imgH. Crosshair centered at pixel ($x, $y).</p>')
       ..writeln('  <div class="crosshair-stage checker-box" data-crosshair-x="$x" data-crosshair-y="$y">')
       ..writeln('    <img src="${escapeHtml(img.src)}" alt="${escapeHtml(texName)}" width="$imgW" height="$imgH">')
       ..writeln('    <svg class="crosshair-svg" viewBox="0 0 $imgW $imgH" preserveAspectRatio="none" aria-label="Crosshair at ($x, $y)">')
-      ..writeln('      <line x1="$x" y1="0" x2="$x" y2="$imgH" stroke="#ff00ff" stroke-width="${strokeW.toStringAsFixed(2)}" stroke-dasharray="6 4"/>')
-      ..writeln('      <line x1="0" y1="$y" x2="$imgW" y2="$y" stroke="#ff00ff" stroke-width="${strokeW.toStringAsFixed(2)}" stroke-dasharray="6 4"/>')
-      ..writeln('      <circle cx="$x" cy="$y" r="${radius.toStringAsFixed(1)}" fill="none" stroke="#ff00ff" stroke-width="${(strokeW * 1.4).toStringAsFixed(2)}"/>')
-      ..writeln('      <rect x="${labelX.toStringAsFixed(1)}" y="${(labelY - 14).toStringAsFixed(1)}" width="88" height="18" rx="3" fill="rgba(15,23,42,0.85)"/>')
-      ..writeln('      <text x="${(labelX + 6).toStringAsFixed(1)}" y="${(labelY - 1).toStringAsFixed(1)}" fill="#ffffff" font-size="11" font-family="monospace">($x, $y)</text>')
+      ..writeln('      <line x1="${cx.toStringAsFixed(1)}" y1="0" x2="${cx.toStringAsFixed(1)}" y2="$imgH" stroke="#ff00ff" stroke-width="${strokeW.toStringAsFixed(2)}" stroke-dasharray="$dashA $dashB"/>')
+      ..writeln('      <line x1="0" y1="${cy.toStringAsFixed(1)}" x2="$imgW" y2="${cy.toStringAsFixed(1)}" stroke="#ff00ff" stroke-width="${strokeW.toStringAsFixed(2)}" stroke-dasharray="$dashA $dashB"/>')
+      ..writeln('      <circle cx="${cx.toStringAsFixed(1)}" cy="${cy.toStringAsFixed(1)}" r="${radius.toStringAsFixed(1)}" fill="none" stroke="#ff00ff" stroke-width="${(strokeW * 1.4).toStringAsFixed(2)}"/>')
+      ..writeln('      <rect x="${labelX.toStringAsFixed(1)}" y="${labelY.toStringAsFixed(1)}" width="${boxW.toStringAsFixed(1)}" height="${boxH.toStringAsFixed(1)}" rx="${(fontSize * 0.25).toStringAsFixed(1)}" fill="rgba(15,23,42,0.85)"/>')
+      ..writeln('      <text x="${(labelX + fontSize * 0.35).toStringAsFixed(1)}" y="${(labelY + fontSize * 1.1).toStringAsFixed(1)}" fill="#ffffff" font-size="${fontSize.toStringAsFixed(1)}" font-family="monospace">${escapeHtml(labelText)}</text>')
       ..writeln('    </svg>')
       ..writeln('  </div>');
   } else {
@@ -728,7 +817,7 @@ String renderPixelHistoryHtmlReport(
         '<td>$i</td>'
         '<td><code>${_asInt(ev['eid'])}</code></td>'
         '<td><strong>${escapeHtml(ev['name'])}</strong>'
-        '${markers.isNotEmpty ? '<div class="marker-chain">${escapeHtml(markers.join(' &rsaquo; '))}</div>' : ''}'
+        '${markers.isNotEmpty ? '<div class="marker-chain">${markers.map(escapeHtml).join(' &rsaquo; ')}</div>' : ''}'
         '</td>'
         '<td>$statusHtml</td>'
         '<td>${_renderPixelSample(_asMap(ev['pre_mod']))}</td>'
@@ -756,10 +845,10 @@ String _renderPixelSample(Map<String, dynamic> sample) {
   final rgbaCss = 'rgba($r,$g,$b,${a.toStringAsFixed(3)})';
   final rgbaText = rgba.map((v) => v.toStringAsFixed(2)).join(', ');
   final extra = <String>[];
-  if (sample.containsKey('depth')) {
+  if (sample['depth'] is num) {
     extra.add('d=${_asDouble(sample['depth']).toStringAsFixed(3)}');
   }
-  if (sample.containsKey('stencil')) {
+  if (sample['stencil'] is num) {
     extra.add('s=${_asInt(sample['stencil'])}');
   }
   return '<div class="pixel-cell">'
@@ -828,11 +917,32 @@ String _renderBuffersTable(List<dynamic> buffers) {
   return sb.toString();
 }
 
-String _matchKeyForDumpPng(String pngPath) {
+String _normalizedPassStem(String pngPath) {
   final base = _basename(pngPath);
-  final m = RegExp(r'^(pass_\d+)_eid_\d+_(.*)\.png$').firstMatch(base);
-  if (m != null) return '${m.group(1)}:${m.group(2)}';
-  return base;
+  final mPass = RegExp(r'^pass_\d+_(?:eid_\d+|clear_only)_(.*)\.png$').firstMatch(base);
+  if (mPass != null) return mPass.group(1)!;
+  final mFinal = RegExp(r'^final_(?:eid_\d+|clear_only)(_rt\d+)?\.png$').firstMatch(base);
+  if (mFinal != null) return 'final${mFinal.group(1) ?? ''}';
+  return base.replaceFirst(RegExp(r'\.png$', caseSensitive: false), '');
+}
+
+Map<String, String> _indexDumpPngsByOccurrence(List<String> pngs) {
+  final counts = <String, int>{};
+  final out = <String, String>{};
+  for (final p in pngs) {
+    final stem = _normalizedPassStem(p);
+    final occ = (counts[stem] ?? 0) + 1;
+    counts[stem] = occ;
+    final key = occ == 1 ? stem : '$stem (#$occ)';
+    out[key] = p;
+  }
+  return out;
+}
+
+bool _isCropSidecarPng(String pngPath) {
+  final lower = _basename(pngPath).toLowerCase();
+  return lower.endsWith('_baseline_crop.png') ||
+      lower.endsWith('_candidate_crop.png');
 }
 
 String _renderVisualPassComparisons(
@@ -842,33 +952,43 @@ String _renderVisualPassComparisons(
   required bool embedImages,
   String? htmlOutPath,
 }) {
-  final baseMap = <String, String>{};
-  for (final p in basePngs) {
-    baseMap[_matchKeyForDumpPng(p)] = p;
-  }
-  final candMap = <String, String>{};
-  for (final p in candPngs) {
-    candMap[_matchKeyForDumpPng(p)] = p;
-  }
-  final heatByKey = <String, String>{};
-  for (final p in heatPngs) {
+  final baseMap = _indexDumpPngsByOccurrence(basePngs);
+  final candMap = _indexDumpPngsByOccurrence(candPngs);
+
+  final filteredHeatPngs = heatPngs.where((p) => !_isCropSidecarPng(p)).toList();
+  final heatByExact = <String, String>{};
+  final heatByStem = <String, String>{};
+  final heatByPassNum = <String, String>{};
+  for (final p in filteredHeatPngs) {
     final base = _basename(p);
-    heatByKey[base] = p;
+    heatByExact.putIfAbsent(base, () => p);
+    heatByStem.putIfAbsent(_normalizedPassStem(p), () => p);
     final m = RegExp(r'(pass_\d+)').firstMatch(base);
-    if (m != null) heatByKey[m.group(1)!] = p;
+    if (m != null) heatByPassNum.putIfAbsent(m.group(1)!, () => p);
   }
 
-  final keys = <String>{...baseMap.keys, ...candMap.keys}.toList()..sort();
+  final keys = <String>[
+    ...baseMap.keys,
+    for (final k in candMap.keys)
+      if (!baseMap.containsKey(k)) k,
+  ];
   final sb = StringBuffer()..writeln('  <div class="compare-list">');
 
   for (var i = 0; i < keys.length; i++) {
     final key = keys[i];
     final bPath = baseMap[key];
     final cPath = candMap[key];
-    final passPrefix = RegExp(r'^(pass_\d+)').firstMatch(key)?.group(1);
-    final hPath = (bPath != null ? heatByKey[_basename(bPath)] : null) ??
-        (passPrefix != null ? heatByKey[passPrefix] : null) ??
-        (heatPngs.length == 1 && keys.length == 1 ? heatPngs.first : null);
+    final passPrefix = bPath != null
+        ? RegExp(r'^(pass_\d+)').firstMatch(_basename(bPath))?.group(1)
+        : (cPath != null
+            ? RegExp(r'^(pass_\d+)').firstMatch(_basename(cPath))?.group(1)
+            : null);
+    final hPath = (bPath != null ? heatByExact[_basename(bPath)] : null) ??
+        heatByStem[key] ??
+        (passPrefix != null ? heatByPassNum[passPrefix] : null) ??
+        (filteredHeatPngs.length == 1 && keys.length == 1
+            ? filteredHeatPngs.first
+            : null);
 
     final bImg = _resolveImage(bPath, embedImages: embedImages, htmlOutPath: htmlOutPath);
     final cImg = _resolveImage(cPath, embedImages: embedImages, htmlOutPath: htmlOutPath);
@@ -899,8 +1019,8 @@ String _renderVisualPassComparisons(
       sb
         ..writeln('      <div id="cmp-$i" class="cmp-container mode-side">')
         ..writeln('        <div class="side-grid">')
-        ..writeln('          <figure><figcaption>Baseline (${escapeHtml(_basename(bPath!))})</figcaption><div class="checker-box zoom-trigger" role="button" tabindex="0" data-zoom-caption="Baseline: ${escapeHtml(key)}"><img src="${escapeHtml(bImg.src)}" alt="Baseline ${escapeHtml(key)}"></div></figure>')
-        ..writeln('          <figure><figcaption>Candidate (${escapeHtml(_basename(cPath!))})</figcaption><div class="checker-box zoom-trigger" role="button" tabindex="0" data-zoom-caption="Candidate: ${escapeHtml(key)}"><img src="${escapeHtml(cImg.src)}" alt="Candidate ${escapeHtml(key)}"></div></figure>');
+        ..writeln('          <figure><figcaption>Baseline (${escapeHtml(_basename(bPath!))})</figcaption><div class="checker-box zoom-trigger" role="button" tabindex="0" data-zoom-caption="Baseline: ${escapeHtml(key)}"><img class="side-base" src="${escapeHtml(bImg.src)}" alt="Baseline ${escapeHtml(key)}"></div></figure>')
+        ..writeln('          <figure><figcaption>Candidate (${escapeHtml(_basename(cPath!))})</figcaption><div class="checker-box zoom-trigger" role="button" tabindex="0" data-zoom-caption="Candidate: ${escapeHtml(key)}"><img class="side-cand" src="${escapeHtml(cImg.src)}" alt="Candidate ${escapeHtml(key)}"></div></figure>');
       if (hImg != null) {
         sb.writeln(
           '          <figure><figcaption>Diff Heatmap (${escapeHtml(_basename(hPath!))})</figcaption><div class="checker-box zoom-trigger" role="button" tabindex="0" data-zoom-caption="Heatmap: ${escapeHtml(key)}"><img src="${escapeHtml(hImg.src)}" alt="Heatmap ${escapeHtml(key)}"></div></figure>',
@@ -910,8 +1030,8 @@ String _renderVisualPassComparisons(
         ..writeln('        </div>')
         ..writeln('        <div class="slider-view">')
         ..writeln('          <div class="slider-stage checker-box">')
-        ..writeln('            <img class="slider-base" src="${escapeHtml(bImg.src)}" alt="Baseline ${escapeHtml(key)}">')
-        ..writeln('            <img class="slider-cand" src="${escapeHtml(cImg.src)}" alt="Candidate ${escapeHtml(key)}" style="clip-path:inset(0 50% 0 0)">')
+        ..writeln('            <img class="slider-base" alt="Baseline ${escapeHtml(key)}" style="clip-path:inset(0 50% 0 0)">')
+        ..writeln('            <img class="slider-cand" alt="Candidate ${escapeHtml(key)}" style="clip-path:inset(0 0 0 50%)">')
         ..writeln('            <div class="slider-divider" style="left:50%"></div>')
         ..writeln('          </div>')
         ..writeln('          <label class="slider-control"><span>Baseline</span><input type="range" min="0" max="100" value="50" class="cmp-range"><span>Candidate</span></label>')
@@ -1067,6 +1187,18 @@ String _wrapHtmlDocument(
       var target = document.getElementById(btn.getAttribute("data-target"));
       var mode = btn.getAttribute("data-mode");
       if (!target) return;
+      if (mode === "slider") {
+        var sideBase = target.querySelector(".side-base");
+        var sideCand = target.querySelector(".side-cand");
+        var slBase = target.querySelector(".slider-base");
+        var slCand = target.querySelector(".slider-cand");
+        if (sideBase && slBase && !slBase.getAttribute("src")) {
+          slBase.setAttribute("src", sideBase.getAttribute("src") || "");
+        }
+        if (sideCand && slCand && !slCand.getAttribute("src")) {
+          slCand.setAttribute("src", sideCand.getAttribute("src") || "");
+        }
+      }
       target.classList.toggle("mode-side", mode === "side");
       target.classList.toggle("mode-slider", mode === "slider");
       btn.parentNode.querySelectorAll(".mode-btn").forEach(function (b) {
@@ -1078,9 +1210,11 @@ String _wrapHtmlDocument(
     input.addEventListener("input", function () {
       var pct = Number(input.value);
       var stage = input.closest(".slider-view").querySelector(".slider-stage");
+      var base = stage.querySelector(".slider-base");
       var cand = stage.querySelector(".slider-cand");
       var div = stage.querySelector(".slider-divider");
-      if (cand) cand.style.clipPath = "inset(0 " + (100 - pct) + "% 0 0)";
+      if (base) base.style.clipPath = "inset(0 " + (100 - pct) + "% 0 0)";
+      if (cand) cand.style.clipPath = "inset(0 0 0 " + pct + "%)";
       if (div) div.style.left = pct + "%";
     });
   });
@@ -1099,7 +1233,7 @@ String _wrapHtmlDocument(
       <button id="zoom-close" type="button" class="close-btn">Close (Esc)</button>
     </div>
     <div class="checker-box modal-img-wrap">
-      <img id="zoom-img" src="" alt="">
+      <img id="zoom-img" alt="">
     </div>
   </div>
 </div>'''
@@ -1205,7 +1339,7 @@ code { background: var(--code-bg); padding: 2px 6px; border-radius: 4px; font-si
 .side-grid figcaption { font-size: 0.8rem; color: var(--muted); margin-bottom: 4px; }
 .cmp-container.mode-side .slider-view { display: none; }
 .cmp-container.mode-slider .side-grid { display: none; }
-.slider-stage { position: relative; max-width: 720px; margin: 0 auto; }
+.slider-stage { position: relative; width: fit-content; max-width: 100%; margin: 0 auto; }
 .slider-stage .slider-cand { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; }
 .slider-divider { position: absolute; top: 0; bottom: 0; width: 2px; background: #ff00ff; pointer-events: none; }
 .slider-control { display: flex; align-items: center; gap: 10px; justify-content: center; margin-top: 8px; font-size: 0.82rem; color: var(--muted); }

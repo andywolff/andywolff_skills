@@ -645,17 +645,59 @@ Future<void> _testHtmlReports() async {
   final stableHtml = renderDiffHtmlReport(stableDiff);
   _expect(stableHtml.contains('data-dvfs-status="stable"'), 'expected stable DVFS badge');
 
-  // CLI end-to-end: `diff --html-out` and `report --html-out`.
+  // Locked identical gpufreq (650 vs 650 MHz) -> still stable even with empty gpu_counter_deltas.
+  final lockedDiff = diffTraceSummaries(summary, summary);
+  _expect((lockedDiff['gpu_counter_deltas'] as List).isEmpty, 'identical diff should keep empty gpu_counter_deltas');
+  final lockedStatus = analyzeDvfsStability(lockedDiff);
+  _expect(lockedStatus['status'] == 'stable', 'locked identical clocks must report stable, got $lockedStatus');
+
+  // One-sided missing gpufreq (missing from baseline or missing from candidate) -> unknown.
+  final noFreqSummary = jsonDecode(jsonEncode(summary)) as Map<String, dynamic>;
+  noFreqSummary['gpu_counters'] = <dynamic>[];
+  final missingBaseStatus = analyzeDvfsStability(diffTraceSummaries(noFreqSummary, summary));
+  final missingCandStatus = analyzeDvfsStability(diffTraceSummaries(summary, noFreqSummary));
+  _expect(missingBaseStatus['status'] == 'unknown', 'missing baseline gpufreq must be unknown, got $missingBaseStatus');
+  _expect(missingCandStatus['status'] == 'unknown', 'missing candidate gpufreq must be unknown, got $missingCandStatus');
+
+  // Cycle counters must not trigger DVFS detection.
+  _expect(!isGpuFrequencyCounter('GPU Clock Cycles', ''), 'GPU Clock Cycles should not match frequency counter');
+  _expect(isGpuFrequencyCounter('gpufreq', 'MHz'), 'gpufreq should match frequency counter');
+
+  // Positive counter delta includes '+' sign.
+  final busyBase = buildTraceSummary(
+    tracePath: '/tmp/b.pftrace',
+    traceDurationMs: 1000.0,
+    gpuStageRows: const <Map<String, String>>[],
+    rasterSliceRows: const <Map<String, String>>[],
+    gpuCounterRows: const <Map<String, String>>[
+      {'counter_name': 'GPU Busy', 'unit': '%', 'sample_count': '10', 'min_val': '10', 'avg_val': '30', 'max_val': '50'},
+    ],
+  );
+  final busyCand = buildTraceSummary(
+    tracePath: '/tmp/c.pftrace',
+    traceDurationMs: 1000.0,
+    gpuStageRows: const <Map<String, String>>[],
+    rasterSliceRows: const <Map<String, String>>[],
+    gpuCounterRows: const <Map<String, String>>[
+      {'counter_name': 'GPU Busy', 'unit': '%', 'sample_count': '10', 'min_val': '20', 'avg_val': '45', 'max_val': '65'},
+    ],
+  );
+  final busyDiffHtml = renderDiffHtmlReport(diffTraceSummaries(busyBase, busyCand));
+  _expect(busyDiffHtml.contains('+15 %'), 'positive counter delta should include + sign');
+
+  // CLI end-to-end: `diff --html-out`, `report --html-out`, and unrecognized JSON rejection.
   final scriptDir = File.fromUri(Platform.script).parent.path;
   final cliScript = '$scriptDir${Platform.pathSeparator}profile_gpu.dart';
   final tmpDir = Directory.systemTemp.createTempSync('profile_gpu_html_test_');
   try {
     final baseJson = '${tmpDir.path}/base.json';
     final candJson = '${tmpDir.path}/cand.json';
+    final badJson = '${tmpDir.path}/bad.json';
     final diffHtmlPath = '${tmpDir.path}/diff.html';
     final summaryHtmlPath = '${tmpDir.path}/summary.html';
     File(baseJson).writeAsStringSync(jsonEncode(summary));
     File(candJson).writeAsStringSync(jsonEncode(throttledCandidate));
+    File(badJson).writeAsStringSync('{}');
 
     final diffProc = await Process.run(
       Platform.resolvedExecutable,
@@ -680,6 +722,12 @@ Future<void> _testHtmlReports() async {
     );
     final reportOut = jsonDecode(reportProc.stdout as String) as Map<String, dynamic>;
     _expect(reportOut['report_type'] == 'summarize', 'expected summarize report_type');
+
+    final badProc = await Process.run(
+      Platform.resolvedExecutable,
+      <String>[cliScript, 'report', badJson, '--html-out', '${tmpDir.path}/bad.html'],
+    );
+    _expect(badProc.exitCode != 0, 'CLI report must reject unrecognized JSON');
   } finally {
     tmpDir.deleteSync(recursive: true);
   }

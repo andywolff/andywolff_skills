@@ -336,6 +336,20 @@ Map<String, dynamic> _readJsonMap(String path) {
   return decoded;
 }
 
+void _requireDirIfPresent(String? dirPath, String flagName) {
+  if (dirPath == null || dirPath.isEmpty) return;
+  if (!Directory(dirPath).existsSync()) {
+    throw StateError('$flagName directory not found: $dirPath');
+  }
+}
+
+void _requireFileIfPresent(String? filePath, String flagName) {
+  if (filePath == null || filePath.isEmpty) return;
+  if (!File(filePath).existsSync()) {
+    throw StateError('$flagName file not found: $filePath');
+  }
+}
+
 Future<int> _run(List<String> rawArgs) async {
   if (rawArgs.isEmpty || rawArgs.contains('--help') || rawArgs.contains('-h')) {
     _printUsage();
@@ -608,6 +622,7 @@ Future<int> _run(List<String> rawArgs) async {
         parsed.options['backend'] ?? explicitBackend,
         capturePath,
       );
+      _requireDirIfPresent(parsed.options['dump-dir'], '--dump-dir');
       final res = backend == 'metal'
           ? await metal_gpudebug.overviewMetal(
               capturePath,
@@ -620,6 +635,7 @@ Future<int> _run(List<String> rawArgs) async {
               androidSerial: parsed.options['android-serial'],
               remotePath: parsed.options['remote-path'],
             );
+      _emitJson(res, parsed.options['json-out']);
       final htmlOut = parsed.options['html-out'];
       if (htmlOut != null && htmlOut.isNotEmpty) {
         _writeHtmlOut(
@@ -633,7 +649,6 @@ Future<int> _run(List<String> rawArgs) async {
           ),
         );
       }
-      _emitJson(res, parsed.options['json-out']);
       return 0;
 
     case 'inspect':
@@ -740,6 +755,7 @@ Future<int> _run(List<String> rawArgs) async {
       if (parsed.options.containsKey('texture')) {
         bridgeArgs.addAll(['--texture', parsed.options['texture']!]);
       }
+      _requireFileIfPresent(parsed.options['image'], '--image');
       final res = await _invokeReplayBridge(
         bridgeArgs,
         capturePath: capturePath,
@@ -747,6 +763,7 @@ Future<int> _run(List<String> rawArgs) async {
         androidSerial: parsed.options['android-serial'],
         remotePath: parsed.options['remote-path'],
       );
+      _emitJson(res, parsed.options['json-out']);
       final htmlOut = parsed.options['html-out'];
       if (htmlOut != null && htmlOut.isNotEmpty) {
         _writeHtmlOut(
@@ -760,7 +777,6 @@ Future<int> _run(List<String> rawArgs) async {
           ),
         );
       }
-      _emitJson(res, parsed.options['json-out']);
       return 0;
 
     case 'dump':
@@ -838,6 +854,7 @@ Future<int> _run(List<String> rawArgs) async {
           remotePath: parsed.options['remote-path'],
         );
       }
+      _emitJson(res, parsed.options['json-out']);
       final htmlOut = parsed.options['html-out'];
       if (htmlOut != null && htmlOut.isNotEmpty) {
         _writeHtmlOut(
@@ -850,7 +867,6 @@ Future<int> _run(List<String> rawArgs) async {
           ),
         );
       }
-      _emitJson(res, parsed.options['json-out']);
       return 0;
 
     case 'diff':
@@ -873,6 +889,9 @@ Future<int> _run(List<String> rawArgs) async {
       if (parsed.positionals.length != 2) {
         throw _UsageException('diff requires <baseline> and <candidate>');
       }
+      _requireDirIfPresent(parsed.options['baseline-dump'], '--baseline-dump');
+      _requireDirIfPresent(parsed.options['candidate-dump'], '--candidate-dump');
+      _requireDirIfPresent(parsed.options['heatmap-dir'], '--heatmap-dir');
       final effectiveBackend = parsed.options['backend'] ?? explicitBackend;
       final baseOv = await _loadOrComputeOverview(
         parsed.positionals[0],
@@ -889,6 +908,7 @@ Future<int> _run(List<String> rawArgs) async {
         device: parsed.options['device'],
       );
       final diff = diffOverviews(baseOv, candOv);
+      _emitJson(diff, parsed.options['json-out']);
       final htmlOut = parsed.options['html-out'];
       if (htmlOut != null && htmlOut.isNotEmpty) {
         _writeHtmlOut(
@@ -904,7 +924,6 @@ Future<int> _run(List<String> rawArgs) async {
           ),
         );
       }
-      _emitJson(diff, parsed.options['json-out']);
       return 0;
 
     case 'report':
@@ -930,13 +949,25 @@ Future<int> _run(List<String> rawArgs) async {
       if (htmlOut == null || htmlOut.isEmpty) {
         throw _UsageException('report requires --html-out <file.html>');
       }
+      _requireDirIfPresent(parsed.options['dump-dir'], '--dump-dir');
+      _requireFileIfPresent(parsed.options['dump-json'], '--dump-json');
+      _requireDirIfPresent(parsed.options['baseline-dump'], '--baseline-dump');
+      _requireDirIfPresent(parsed.options['candidate-dump'], '--candidate-dump');
+      _requireDirIfPresent(parsed.options['heatmap-dir'], '--heatmap-dir');
+      _requireFileIfPresent(parsed.options['image'], '--image');
       final inputPath = parsed.positionals[0];
       final payload = _readJsonMap(inputPath);
+      final reportType = html_report.detectReportType(payload);
+      if (reportType == null) {
+        throw StateError(
+          'Unrecognized frame debug JSON in $inputPath: expected overview, '
+          'dump, diff, or pixel-history output.',
+        );
+      }
       final dumpJsonPath = parsed.options['dump-json'];
       final dumpJson = dumpJsonPath != null && dumpJsonPath.isNotEmpty
           ? _readJsonMap(dumpJsonPath)
           : null;
-      final reportType = html_report.detectReportType(payload);
       final html = html_report.renderFrameHtmlReport(
         payload,
         title: parsed.options['title'],
