@@ -4,7 +4,7 @@ trigger: always_on
 
 # Writing Style Guidelines
 
-Write in flowing prose paragraphs and headings rather than bullet points or numbered lists, because lists usually lose the connecting narrative between items. Use a short bulleted list only when the items are truly self-contained and unordered.
+Write in flowing prose paragraphs and headings rather than bullet points or numbered lists, because lists usually lose the connecting narrative between items. Use a short bulleted list only when the items are truly self-contained and unordered, and avoid formulaic bold lead-in titles on list items outside glossaries or parameter lists.
 
 Avoid em dashes, semicolons, and parenthetical asides in prose. Use commas or shorter sentences instead, and keep sentences concise and direct rather than stacking multiple clauses.
 
