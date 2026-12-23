@@ -17,7 +17,7 @@ In the script commands below, `{skill_dir}` refers to the directory containing t
 
 ## 1. Automated Worktree Analysis
 
-Run the bundled Dart scripts to inspect all sibling worktrees for branch names, direct or squash-merge status, dirty files, PR status (including `[return later]` comments on closed PRs), `engine/src/out` disk usage, and active agent sessions:
+Run the bundled Dart scripts to inspect all sibling worktrees for branch names, direct or squash-merge status, base-commit age (`[SOON]` at 5–6 days and `[STALE]` at 7+ days behind upstream on unmerged branches for `@auto-submit` hygiene; override via `--max-base-age-days <n>`), dirty files, PR status (including `[return later]` comments on closed PRs), `engine/src/out` disk usage, and active agent sessions:
 
 ```bash
 dart {skill_dir}/scripts/check_worktrees.dart

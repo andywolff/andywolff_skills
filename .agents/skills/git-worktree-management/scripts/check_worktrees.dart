@@ -12,6 +12,7 @@ class WorktreeReport {
   final String pathBase;
   final String branch;
   final String mergeStatus;
+  final String baseAge;
   final String cleanStatus;
   final String prStatus;
   final String engineOutSize;
@@ -21,6 +22,7 @@ class WorktreeReport {
     required this.pathBase,
     required this.branch,
     required this.mergeStatus,
+    required this.baseAge,
     required this.cleanStatus,
     required this.prStatus,
     required this.engineOutSize,
@@ -31,6 +33,7 @@ class WorktreeReport {
     pathBase,
     branch,
     mergeStatus,
+    baseAge,
     cleanStatus,
     prStatus,
     engineOutSize,
@@ -42,17 +45,26 @@ const _tableColumns = [
   (title: 'Worktree Path', width: 40),
   (title: 'Branch', width: 25),
   (title: 'Merge Status', width: 18),
+  (title: 'Base Age', width: 16),
   (title: 'Clean Status', width: 12),
   (title: 'PR Status', width: 32),
   (title: 'Engine Out', width: 12),
   (title: 'Active Session', width: 25),
 ];
 
+const _defaultStaleBaseAgeDays = 7;
+
 Future<void> main(List<String> args) async {
   final repoIdx = args.indexOf('--repo');
   final targetRepo = repoIdx != -1 && repoIdx + 1 < args.length
       ? args[repoIdx + 1]
       : null;
+  final maxAgeIdx = args.indexOf('--max-base-age-days');
+  final staleBaseAgeDays =
+      (maxAgeIdx != -1 && maxAgeIdx + 1 < args.length
+          ? int.tryParse(args[maxAgeIdx + 1])
+          : null) ??
+      _defaultStaleBaseAgeDays;
 
   final repoRootResult = await Process.run('git', [
     if (targetRepo != null) ...['-C', targetRepo],
@@ -90,7 +102,13 @@ Future<void> main(List<String> args) async {
 
   printTable([
     for (final path in worktreePaths)
-      await evaluateWorktree(path, repoRoot, upstreamBranch, activeSessions),
+      await evaluateWorktree(
+        path,
+        repoRoot,
+        upstreamBranch,
+        activeSessions,
+        staleBaseAgeDays: staleBaseAgeDays,
+      ),
   ]);
 }
 
@@ -99,8 +117,9 @@ Future<WorktreeReport> evaluateWorktree(
   String path,
   String repoRoot,
   String upstreamBranch,
-  Map<String, List<SessionInfo>> activeSessions,
-) async {
+  Map<String, List<SessionInfo>> activeSessions, {
+  int staleBaseAgeDays = _defaultStaleBaseAgeDays,
+}) async {
   final pathBase = path.split('/').last;
 
   if (!Directory(path).existsSync()) {
@@ -108,6 +127,7 @@ Future<WorktreeReport> evaluateWorktree(
       pathBase: pathBase,
       branch: '(missing)',
       mergeStatus: 'N/A',
+      baseAge: 'N/A',
       cleanStatus: 'N/A',
       prStatus: 'N/A',
       engineOutSize: 'N/A',
@@ -128,16 +148,84 @@ Future<WorktreeReport> evaluateWorktree(
         ? (state: prInfo.state, number: prInfo.number)
         : null,
   );
+  final isMerged = mergeStatus.startsWith('Merged');
+  final baseCommitDate = isDetached
+      ? null
+      : await getBaseCommitDate(path, upstreamBranch);
+  final baseAge = formatBaseAge(
+    baseCommitDate,
+    isMerged: isMerged,
+    staleDays: staleBaseAgeDays,
+  );
 
   return WorktreeReport(
     pathBase: pathBase,
     branch: branch,
     mergeStatus: mergeStatus,
+    baseAge: baseAge,
     cleanStatus: cleanStatus,
     prStatus: formatPrStatus(prInfo, isDetached: isDetached),
     engineOutSize: engineOutSize,
     activeStatus: formatActiveStatus(activeSessions[path] ?? const []),
   );
+}
+
+/// Returns the committer timestamp of `git merge-base <upstreamBranch> HEAD`.
+Future<DateTime?> getBaseCommitDate(String path, String upstreamBranch) async {
+  final mbResult = await Process.run('git', [
+    '-C',
+    path,
+    'merge-base',
+    upstreamBranch,
+    'HEAD',
+  ]);
+  if (mbResult.exitCode != 0) {
+    return null;
+  }
+  final sha = (mbResult.stdout as String).trim();
+  if (sha.isEmpty) {
+    return null;
+  }
+  final dateResult = await Process.run('git', [
+    '-C',
+    path,
+    'show',
+    '-s',
+    '--format=%cI',
+    sha,
+  ]);
+  if (dateResult.exitCode != 0) {
+    return null;
+  }
+  final raw = (dateResult.stdout as String).trim();
+  return raw.isEmpty ? null : DateTime.tryParse(raw);
+}
+
+/// Formats base-commit age and flags unmerged branches nearing or past [staleDays].
+String formatBaseAge(
+  DateTime? baseCommitDate, {
+  required bool isMerged,
+  DateTime? now,
+  int staleDays = _defaultStaleBaseAgeDays,
+}) {
+  if (baseCommitDate == null) {
+    return '-';
+  }
+  final current = (now ?? DateTime.now()).toUtc();
+  final diff = current.difference(baseCommitDate.toUtc());
+  final days = diff.isNegative ? 0 : diff.inDays;
+  final label = days == 0 ? '<1d' : '${days}d';
+  if (isMerged || staleDays <= 0) {
+    return label;
+  }
+  if (days >= staleDays) {
+    return '$label [STALE]';
+  }
+  final warnDays = staleDays > 2 ? staleDays - 2 : staleDays;
+  if (days >= warnDays) {
+    return '$label [SOON]';
+  }
+  return label;
 }
 
 /// Measures the human-readable disk usage of `engine/src/out` if populated.
