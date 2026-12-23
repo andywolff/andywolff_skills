@@ -140,10 +140,25 @@ Compare any two `.trace` bundles, `.pftrace` files, or precomputed `summarize` J
 dart {skill_dir}/scripts/profile_gpu.dart diff \
   /tmp/impeller_before.trace /tmp/impeller_after.trace \
   --process my_flutter_app \
-  --json-out /tmp/gpu_diff.json
+  --json-out /tmp/gpu_diff.json \
+  --html-out /tmp/gpu_diff.html
 ```
 
-## 5. Verification, Cleanup, and Schema Reference
+## 5. Self-Contained HTML Visual Reports
+
+Pass `--html-out <file.html>` directly to `summarize` or `diff`, or render an offline HTML report later from any saved `schema_version: 1` summary or diff JSON file with `report`:
+
+```bash
+dart {skill_dir}/scripts/profile_gpu.dart report /tmp/before_summary.json \
+  --html-out /tmp/before_summary.html
+
+dart {skill_dir}/scripts/profile_gpu.dart report /tmp/gpu_diff.json \
+  --html-out /tmp/gpu_diff.html
+```
+
+Generated reports use inline SVG and CSS with zero external dependencies so they open offline in any browser and screenshot cleanly for PRs or issues. Summary reports chart `1.raster` percentiles and GPU stages against 60 Hz (`16.67 ms`) and 120 Hz (`8.33 ms`) budgets alongside stacked per-submission breakdowns and FrameTimeline jank. Diff reports render before/after delta bars and a prominent DVFS / `gpufreq` stability badge when GPU clock speeds shifted between runs.
+
+## 6. Verification, Cleanup, and Schema Reference
 
 * **Run pure-Dart unit tests**:
   ```bash

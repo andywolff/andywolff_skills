@@ -73,7 +73,16 @@ dart /path/to/andywolff_skills/.agents/skills/profile-impeller-gpu/scripts/profi
 adb -s <adb-serial> shell setprop debug.graphics.gpu.profiler.perfetto 1
 ```
 
-## 3. Verification
+## 3. HTML Visual Reports
+
+Generate offline, single-file HTML/SVG visual reports from `summarize` or `diff` by passing `--html-out <file.html>`, or render from a saved `schema_version: 1` JSON file with `report`:
+
+```sh
+dart /path/to/andywolff_skills/.agents/skills/profile-impeller-gpu/scripts/profile_gpu.dart report /tmp/before_summary.json --html-out /tmp/before_summary.html
+dart /path/to/andywolff_skills/.agents/skills/profile-impeller-gpu/scripts/profile_gpu.dart diff /tmp/before_summary.json /tmp/after_summary.json --html-out /tmp/gpu_diff.html
+```
+
+## 4. Verification
 
 Run static analysis and the pure-Dart unit test suite:
 

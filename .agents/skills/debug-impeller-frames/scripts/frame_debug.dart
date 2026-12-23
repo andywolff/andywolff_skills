@@ -12,6 +12,7 @@ import 'dart:io';
 import 'adapters/android_adb.dart' as android_adb;
 import 'adapters/metal_gpudebug.dart' as metal_gpudebug;
 import 'frame_diff.dart';
+import 'html_report.dart' as html_report;
 
 void main(List<String> args) async {
   try {
@@ -48,19 +49,28 @@ Commands:
                   [--timeout <sec>] [--apk <renderdoc.apk>] [--json-out <file>]
   overview <capture> [--backend renderdoc|metal] [--icd <json>]
            [--android-serial <serial>] [--remote-path <path>]
-           [--device <id>] [--json-out <file>]
+           [--device <id>] [--dump-dir <dir>] [--json-out <file>]
+           [--html-out <file.html>] [--link-images] [--title <text>]
   inspect <capture> --eid <id> [--disasm] [--backend renderdoc|metal]
           [--icd <json>] [--android-serial <serial>] [--remote-path <path>]
           [--device <id>] [--json-out <file>]
   pixel-history <capture> --x <x> --y <y> [--eid <id>] [--texture <id>]
-                [--backend renderdoc|metal] [--icd <json>]
+                [--image <png>] [--backend renderdoc|metal] [--icd <json>]
                 [--android-serial <serial>] [--remote-path <path>]
-                [--json-out <file>]
+                [--json-out <file>] [--html-out <file.html>] [--link-images]
+                [--title <text>]
   dump <capture> --out-dir <dir> [--eids <a,b>] [--all-passes] [--all-rts]
        [--backend renderdoc|metal] [--icd <json>] [--android-serial <serial>]
        [--remote-path <path>] [--device <id>] [--json-out <file>]
+       [--html-out <file.html>] [--link-images] [--title <text>]
   diff <baseline> <candidate> [--backend renderdoc|metal] [--icd <json>]
-       [--android-serial <serial>] [--device <id>] [--json-out <file>]
+       [--android-serial <serial>] [--device <id>] [--baseline-dump <dir>]
+       [--candidate-dump <dir>] [--heatmap-dir <dir>] [--json-out <file>]
+       [--html-out <file.html>] [--link-images] [--title <text>]
+  report <input.json> --html-out <file.html> [--dump-dir <dir>]
+         [--dump-json <file>] [--baseline-dump <dir>] [--candidate-dump <dir>]
+         [--heatmap-dir <dir>] [--image <png>] [--link-images] [--title <text>]
+         [--json-out <file>]
 ''');
 }
 
@@ -305,6 +315,39 @@ void _emitJson(Map<String, dynamic> data, String? jsonOut) {
     outFile.writeAsStringSync('$text\n');
   }
   stdout.writeln(text);
+}
+
+void _writeHtmlOut(String? htmlOut, String htmlContent) {
+  if (htmlOut == null || htmlOut.isEmpty) return;
+  final outFile = File(htmlOut);
+  outFile.parent.createSync(recursive: true);
+  outFile.writeAsStringSync(htmlContent);
+}
+
+Map<String, dynamic> _readJsonMap(String path) {
+  final file = File(path);
+  if (!file.existsSync()) {
+    throw StateError('JSON file not found: $path');
+  }
+  final decoded = jsonDecode(file.readAsStringSync());
+  if (decoded is! Map<String, dynamic>) {
+    throw StateError('Expected JSON object in $path');
+  }
+  return decoded;
+}
+
+void _requireDirIfPresent(String? dirPath, String flagName) {
+  if (dirPath == null || dirPath.isEmpty) return;
+  if (!Directory(dirPath).existsSync()) {
+    throw StateError('$flagName directory not found: $dirPath');
+  }
+}
+
+void _requireFileIfPresent(String? filePath, String flagName) {
+  if (filePath == null || filePath.isEmpty) return;
+  if (!File(filePath).existsSync()) {
+    throw StateError('$flagName file not found: $filePath');
+  }
 }
 
 Future<int> _run(List<String> rawArgs) async {
@@ -564,8 +607,12 @@ Future<int> _run(List<String> rawArgs) async {
           'android-serial',
           'remote-path',
           'device',
+          'dump-dir',
           'json-out',
+          'html-out',
+          'title',
         },
+        flagOptions: {'link-images'},
       );
       if (parsed.positionals.length != 1) {
         throw _UsageException('overview requires <capture>');
@@ -575,6 +622,7 @@ Future<int> _run(List<String> rawArgs) async {
         parsed.options['backend'] ?? explicitBackend,
         capturePath,
       );
+      _requireDirIfPresent(parsed.options['dump-dir'], '--dump-dir');
       final res = backend == 'metal'
           ? await metal_gpudebug.overviewMetal(
               capturePath,
@@ -588,6 +636,19 @@ Future<int> _run(List<String> rawArgs) async {
               remotePath: parsed.options['remote-path'],
             );
       _emitJson(res, parsed.options['json-out']);
+      final htmlOut = parsed.options['html-out'];
+      if (htmlOut != null && htmlOut.isNotEmpty) {
+        _writeHtmlOut(
+          htmlOut,
+          html_report.renderOverviewHtmlReport(
+            res,
+            dumpDir: parsed.options['dump-dir'],
+            title: parsed.options['title'],
+            embedImages: !parsed.flags.contains('link-images'),
+            htmlOutPath: htmlOut,
+          ),
+        );
+      }
       return 0;
 
     case 'inspect':
@@ -654,12 +715,16 @@ Future<int> _run(List<String> rawArgs) async {
           'y',
           'eid',
           'texture',
+          'image',
           'icd',
           'android-serial',
           'remote-path',
           'device',
           'json-out',
+          'html-out',
+          'title',
         },
+        flagOptions: {'link-images'},
       );
       if (parsed.positionals.length != 1 ||
           !parsed.options.containsKey('x') ||
@@ -690,6 +755,7 @@ Future<int> _run(List<String> rawArgs) async {
       if (parsed.options.containsKey('texture')) {
         bridgeArgs.addAll(['--texture', parsed.options['texture']!]);
       }
+      _requireFileIfPresent(parsed.options['image'], '--image');
       final res = await _invokeReplayBridge(
         bridgeArgs,
         capturePath: capturePath,
@@ -698,6 +764,19 @@ Future<int> _run(List<String> rawArgs) async {
         remotePath: parsed.options['remote-path'],
       );
       _emitJson(res, parsed.options['json-out']);
+      final htmlOut = parsed.options['html-out'];
+      if (htmlOut != null && htmlOut.isNotEmpty) {
+        _writeHtmlOut(
+          htmlOut,
+          html_report.renderPixelHistoryHtmlReport(
+            res,
+            imagePath: parsed.options['image'],
+            title: parsed.options['title'],
+            embedImages: !parsed.flags.contains('link-images'),
+            htmlOutPath: htmlOut,
+          ),
+        );
+      }
       return 0;
 
     case 'dump':
@@ -712,8 +791,10 @@ Future<int> _run(List<String> rawArgs) async {
           'remote-path',
           'device',
           'json-out',
+          'html-out',
+          'title',
         },
-        flagOptions: {'all-passes', 'all-rts'},
+        flagOptions: {'all-passes', 'all-rts', 'link-images'},
       );
       if (parsed.positionals.length != 1 ||
           !parsed.options.containsKey('out-dir')) {
@@ -724,6 +805,7 @@ Future<int> _run(List<String> rawArgs) async {
         parsed.options['backend'] ?? explicitBackend,
         capturePath,
       );
+      final Map<String, dynamic> res;
       if (backend == 'metal') {
         List<int>? eids;
         if (parsed.options.containsKey('eids')) {
@@ -740,7 +822,7 @@ Future<int> _run(List<String> rawArgs) async {
               })
               .toList();
         }
-        final res = await metal_gpudebug.dumpMetal(
+        res = await metal_gpudebug.dumpMetal(
           capturePath,
           outDir: parsed.options['out-dir']!,
           eids: eids,
@@ -748,42 +830,68 @@ Future<int> _run(List<String> rawArgs) async {
           allRts: parsed.flags.contains('all-rts'),
           device: parsed.options['device'],
         );
-        _emitJson(res, parsed.options['json-out']);
-        return 0;
+      } else {
+        final bridgeArgs = <String>[
+          'dump',
+          capturePath,
+          '--out-dir',
+          parsed.options['out-dir']!,
+        ];
+        if (parsed.options.containsKey('eids')) {
+          bridgeArgs.addAll(['--eids', parsed.options['eids']!]);
+        }
+        if (parsed.flags.contains('all-passes')) {
+          bridgeArgs.add('--all-passes');
+        }
+        if (parsed.flags.contains('all-rts')) {
+          bridgeArgs.add('--all-rts');
+        }
+        res = await _invokeReplayBridge(
+          bridgeArgs,
+          capturePath: capturePath,
+          icdPath: parsed.options['icd'],
+          androidSerial: parsed.options['android-serial'],
+          remotePath: parsed.options['remote-path'],
+        );
       }
-      final bridgeArgs = <String>[
-        'dump',
-        capturePath,
-        '--out-dir',
-        parsed.options['out-dir']!,
-      ];
-      if (parsed.options.containsKey('eids')) {
-        bridgeArgs.addAll(['--eids', parsed.options['eids']!]);
-      }
-      if (parsed.flags.contains('all-passes')) {
-        bridgeArgs.add('--all-passes');
-      }
-      if (parsed.flags.contains('all-rts')) {
-        bridgeArgs.add('--all-rts');
-      }
-      final res = await _invokeReplayBridge(
-        bridgeArgs,
-        capturePath: capturePath,
-        icdPath: parsed.options['icd'],
-        androidSerial: parsed.options['android-serial'],
-        remotePath: parsed.options['remote-path'],
-      );
       _emitJson(res, parsed.options['json-out']);
+      final htmlOut = parsed.options['html-out'];
+      if (htmlOut != null && htmlOut.isNotEmpty) {
+        _writeHtmlOut(
+          htmlOut,
+          html_report.renderDumpHtmlReport(
+            res,
+            title: parsed.options['title'],
+            embedImages: !parsed.flags.contains('link-images'),
+            htmlOutPath: htmlOut,
+          ),
+        );
+      }
       return 0;
 
     case 'diff':
       final parsed = _parseArgs(
         cmdArgs,
-        valueOptions: {'backend', 'icd', 'android-serial', 'device', 'json-out'},
+        valueOptions: {
+          'backend',
+          'icd',
+          'android-serial',
+          'device',
+          'baseline-dump',
+          'candidate-dump',
+          'heatmap-dir',
+          'json-out',
+          'html-out',
+          'title',
+        },
+        flagOptions: {'link-images'},
       );
       if (parsed.positionals.length != 2) {
         throw _UsageException('diff requires <baseline> and <candidate>');
       }
+      _requireDirIfPresent(parsed.options['baseline-dump'], '--baseline-dump');
+      _requireDirIfPresent(parsed.options['candidate-dump'], '--candidate-dump');
+      _requireDirIfPresent(parsed.options['heatmap-dir'], '--heatmap-dir');
       final effectiveBackend = parsed.options['backend'] ?? explicitBackend;
       final baseOv = await _loadOrComputeOverview(
         parsed.positionals[0],
@@ -801,9 +909,91 @@ Future<int> _run(List<String> rawArgs) async {
       );
       final diff = diffOverviews(baseOv, candOv);
       _emitJson(diff, parsed.options['json-out']);
+      final htmlOut = parsed.options['html-out'];
+      if (htmlOut != null && htmlOut.isNotEmpty) {
+        _writeHtmlOut(
+          htmlOut,
+          html_report.renderDiffHtmlReport(
+            diff,
+            baselineDumpDir: parsed.options['baseline-dump'],
+            candidateDumpDir: parsed.options['candidate-dump'],
+            heatmapDir: parsed.options['heatmap-dir'],
+            title: parsed.options['title'],
+            embedImages: !parsed.flags.contains('link-images'),
+            htmlOutPath: htmlOut,
+          ),
+        );
+      }
       return 0;
+
+    case 'report':
+      return _handleReport(cmdArgs);
 
     default:
       throw _UsageException('Unknown command: $command');
   }
+}
+
+int _handleReport(List<String> cmdArgs) {
+  final parsed = _parseArgs(
+    cmdArgs,
+    valueOptions: {
+      'html-out',
+      'dump-dir',
+      'dump-json',
+      'baseline-dump',
+      'candidate-dump',
+      'heatmap-dir',
+      'image',
+      'title',
+      'json-out',
+    },
+    flagOptions: {'link-images'},
+  );
+  if (parsed.positionals.length != 1) {
+    throw _UsageException('report requires <input.json>');
+  }
+  final htmlOut = parsed.options['html-out'];
+  if (htmlOut == null || htmlOut.isEmpty) {
+    throw _UsageException('report requires --html-out <file.html>');
+  }
+  _requireDirIfPresent(parsed.options['dump-dir'], '--dump-dir');
+  _requireFileIfPresent(parsed.options['dump-json'], '--dump-json');
+  _requireDirIfPresent(parsed.options['baseline-dump'], '--baseline-dump');
+  _requireDirIfPresent(parsed.options['candidate-dump'], '--candidate-dump');
+  _requireDirIfPresent(parsed.options['heatmap-dir'], '--heatmap-dir');
+  _requireFileIfPresent(parsed.options['image'], '--image');
+  final inputPath = parsed.positionals[0];
+  final payload = _readJsonMap(inputPath);
+  final reportType = html_report.detectReportType(payload);
+  if (reportType == null) {
+    throw StateError(
+      'Unrecognized frame debug JSON in $inputPath: expected overview, '
+      'dump, diff, or pixel-history output.',
+    );
+  }
+  final dumpJsonPath = parsed.options['dump-json'];
+  final dumpJson = dumpJsonPath != null && dumpJsonPath.isNotEmpty
+      ? _readJsonMap(dumpJsonPath)
+      : null;
+  final html = html_report.renderFrameHtmlReport(
+    payload,
+    title: parsed.options['title'],
+    dumpDir: parsed.options['dump-dir'],
+    dumpJson: dumpJson,
+    baselineDumpDir: parsed.options['baseline-dump'],
+    candidateDumpDir: parsed.options['candidate-dump'],
+    heatmapDir: parsed.options['heatmap-dir'],
+    imagePath: parsed.options['image'],
+    embedImages: !parsed.flags.contains('link-images'),
+    htmlOutPath: htmlOut,
+  );
+  _writeHtmlOut(htmlOut, html);
+  _emitJson({
+    'schema_version': 1,
+    'report_type': reportType,
+    'input_path': File(inputPath).absolute.path,
+    'html_out': File(htmlOut).absolute.path,
+  }, parsed.options['json-out']);
+  return 0;
 }

@@ -182,6 +182,39 @@ Map<String, dynamic> buildTraceSummary({
   };
 }
 
+List<Map<String, dynamic>> _buildSlowestSubmissions(
+  Map<String, Map<String, double>> bySubmission,
+  Map<String, double> submissionTotals,
+  int topSlowestCount,
+) {
+  final sortedSubs = submissionTotals.keys.toList()
+    ..sort((a, b) => submissionTotals[b]!.compareTo(submissionTotals[a]!));
+  return <Map<String, dynamic>>[
+    for (final subId in sortedSubs.take(topSlowestCount))
+      <String, dynamic>{
+        'submission_id': int.tryParse(subId) ?? subId,
+        'total_ms': roundMs(submissionTotals[subId]!),
+        'buckets': <String, double>{
+          for (final entry in bySubmission[subId]!.entries)
+            entry.key: roundMs(entry.value),
+        },
+      },
+  ];
+}
+
+void _recordSubmissionSlice(
+  Map<String, Map<String, double>> bySubmission,
+  Map<String, double> submissionTotals,
+  String rawSub,
+  String bucket,
+  double durMs,
+) {
+  if (rawSub.isEmpty) return;
+  final subBuckets = bySubmission.putIfAbsent(rawSub, () => <String, double>{});
+  subBuckets[bucket] = (subBuckets[bucket] ?? 0.0) + durMs;
+  submissionTotals[rawSub] = (submissionTotals[rawSub] ?? 0.0) + durMs;
+}
+
 Map<String, dynamic> _summarizeGpuStages(
   List<Map<String, String>> gpuStageRows,
   int topSlowestCount,
@@ -195,28 +228,29 @@ Map<String, dynamic> _summarizeGpuStages(
     'other': <double>[],
   };
   final allStageSlices = <Map<String, dynamic>>[];
+  final bySubmission = <String, Map<String, double>>{};
+  final submissionTotals = <String, double>{};
 
   for (final row in gpuStageRows) {
     final name = (row['stage_name'] ?? '').trim();
-    if (name.isEmpty) continue;
     final durNs = double.tryParse(row['dur_ns'] ?? '') ?? 0.0;
-    if (durNs <= 0) continue;
+    if (name.isEmpty || durNs <= 0) continue;
     final durMs = durNs / 1e6;
     final tsNs = double.tryParse(row['ts_ns'] ?? '') ?? 0.0;
     final bucket = classifyGpuStageBucket(name);
+    final rawSub = (row['submission_id'] ?? '').trim();
+    final renderTarget = row['render_target'] ?? '';
 
     byStage.putIfAbsent(name, () => <double>[]).add(durMs);
     byBucket[bucket]!.add(durMs);
+    _recordSubmissionSlice(bySubmission, submissionTotals, rawSub, bucket, durMs);
     allStageSlices.add(<String, dynamic>{
       'name': name,
       'bucket': bucket,
       'ts_ms': roundMs(tsNs / 1e6),
       'dur_ms': roundMs(durMs),
-      if ((row['submission_id'] ?? '').isNotEmpty)
-        'submission_id':
-            int.tryParse(row['submission_id']!) ?? row['submission_id'],
-      if ((row['render_target'] ?? '').isNotEmpty)
-        'render_target': row['render_target'],
+      if (rawSub.isNotEmpty) 'submission_id': int.tryParse(rawSub) ?? rawSub,
+      if (renderTarget.isNotEmpty) 'render_target': renderTarget,
     });
   }
 
@@ -247,6 +281,11 @@ Map<String, dynamic> _summarizeGpuStages(
   allStageSlices.sort(
     (a, b) => (b['dur_ms'] as num).compareTo(a['dur_ms'] as num),
   );
+  final slowestSubmissions = _buildSlowestSubmissions(
+    bySubmission,
+    submissionTotals,
+    topSlowestCount,
+  );
 
   return <String, dynamic>{
     'total_stage_count': totalStageCount,
@@ -254,6 +293,7 @@ Map<String, dynamic> _summarizeGpuStages(
     'buckets': bucketSummary,
     'stages': stagesList,
     'slowest_slices': allStageSlices.take(topSlowestCount).toList(),
+    if (slowestSubmissions.isNotEmpty) 'slowest_submissions': slowestSubmissions,
   };
 }
 
@@ -583,6 +623,78 @@ List<Map<String, dynamic>> _diffGpuCounters(
   return deltas;
 }
 
+/// Returns true when a counter name/unit represents GPU clock frequency rather
+/// than cycle counts, busy percentages, or event counters.
+bool isGpuFrequencyCounter(String name, [String unit = '']) {
+  final lower = name.toLowerCase();
+  const excludedTokens = <String>[
+    'cycle',
+    'tick',
+    'active',
+    'count',
+    'change',
+    'busy',
+    'util',
+    'memory',
+    'mem',
+    'temp',
+    'power',
+  ];
+  for (final tok in excludedTokens) {
+    if (lower.contains(tok)) return false;
+  }
+  final lowerUnit = unit.trim().toLowerCase();
+  final hasFreqUnit = lowerUnit == 'hz' ||
+      lowerUnit == 'khz' ||
+      lowerUnit == 'mhz' ||
+      lowerUnit == 'ghz';
+  if (lower.contains('gpufreq') ||
+      lower.contains('gpu_freq') ||
+      lower.contains('gpu freq') ||
+      (lower.contains('gpu') && lower.contains('freq'))) {
+    return true;
+  }
+  if (lower.contains('gpu clock') || lower.contains('gpu_clock')) {
+    return hasFreqUnit || lower.endsWith('clock') || lower.contains('clock rate');
+  }
+  return lower.contains('gpu') && hasFreqUnit;
+}
+
+Map<String, dynamic>? _diffDvfsSummary(
+  Object? baseCounters,
+  Object? candCounters,
+) {
+  final baseMap = _indexByName(baseCounters);
+  final candMap = _indexByName(candCounters);
+  final freqNames = <String>{...baseMap.keys, ...candMap.keys}.where((name) {
+    final unit = ((candMap[name]?['unit'] ?? baseMap[name]?['unit']) as String?) ?? '';
+    return isGpuFrequencyCounter(name, unit);
+  }).toList()
+    ..sort((a, b) {
+      final aExact = a.toLowerCase().contains('gpufreq') ? 0 : 1;
+      final bExact = b.toLowerCase().contains('gpufreq') ? 0 : 1;
+      if (aExact != bExact) return aExact.compareTo(bExact);
+      return a.compareTo(b);
+    });
+  if (freqNames.isEmpty) return null;
+
+  final chosen = freqNames.first;
+  final bc = baseMap[chosen];
+  final cc = candMap[chosen];
+  final basePresent = bc != null;
+  final candPresent = cc != null;
+  final baseMean = basePresent ? _asDouble(bc['mean']) : 0.0;
+  final candMean = candPresent ? _asDouble(cc['mean']) : 0.0;
+  final unit = ((cc?['unit'] ?? bc?['unit']) as String?) ?? '';
+  return <String, dynamic>{
+    'name': chosen,
+    if (unit.isNotEmpty) 'unit': unit,
+    'baseline_present': basePresent,
+    'candidate_present': candPresent,
+    'mean': _numericDelta(baseMean, candMean),
+  };
+}
+
 /// Diffs two `schema_version: 1` GPU timing summaries.
 Map<String, dynamic> diffTraceSummaries(
   Map<String, dynamic> baseline,
@@ -595,12 +707,17 @@ Map<String, dynamic> diffTraceSummaries(
   final backend = baseBackend == candBackend
       ? baseBackend
       : '${baseBackend}_vs_$candBackend';
+  final dvfs = _diffDvfsSummary(
+    baseline['gpu_counters'],
+    candidate['gpu_counters'],
+  );
 
   return <String, dynamic>{
     'schema_version': 1,
     'backend': backend,
     'baseline_trace': baseline['trace_path'],
     'candidate_trace': candidate['trace_path'],
+    if (dvfs != null) 'dvfs': dvfs,
     'raster_frame_deltas': _diffThreadFrames(
       _asMap(baseline['raster_frames']),
       _asMap(candidate['raster_frames']),

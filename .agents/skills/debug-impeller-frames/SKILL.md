@@ -128,7 +128,30 @@ dart {skill_dir}/scripts/frame_debug.dart diff \
 
 Pair dumped pass PNGs with the [pixel-diff-images](../pixel-diff-images/SKILL.md) skill (`dart {skill_dir}/../pixel-diff-images/scripts/diff_images.dart`) to compute exact channel deltas and visual diff heatmaps for specific regions of interest.
 
-## 5. Verification, Cleanup, and Schema Reference
+## 5. Self-Contained HTML Visual Reports
+
+Pass `--html-out <file.html>` to `overview`, `dump`, `diff`, or `pixel-history`, or render an offline report from saved `schema_version: 1` JSON and PNG artifacts with `report`. PNG attachments are embedded as base64 data URIs by default so reports stay portable as a single file (pass `--link-images` to reference external file paths instead).
+
+```bash
+# Pass filmstrip over checkerboard transparency with click-to-zoom:
+dart {skill_dir}/scripts/frame_debug.dart report /tmp/overview.json \
+  --dump-dir /tmp/pass_pngs \
+  --html-out /tmp/overview_report.html
+
+# Side-by-side / split-slider pass diff with optional pixel-diff-images heatmaps:
+dart {skill_dir}/scripts/frame_debug.dart report /tmp/frame_diff.json \
+  --baseline-dump /tmp/before_pngs \
+  --candidate-dump /tmp/after_pngs \
+  --heatmap-dir /tmp/heatmaps \
+  --html-out /tmp/diff_report.html
+
+# Pixel-history crosshair overlay on a target attachment PNG:
+dart {skill_dir}/scripts/frame_debug.dart report /tmp/pixel_history.json \
+  --image /tmp/pass_pngs/final_eid_88.png \
+  --html-out /tmp/pixel_history.html
+```
+
+## 6. Verification, Cleanup, and Schema Reference
 
 * **Verify non-empty captures**: A real Impeller frame capture is typically tens to hundreds of kilobytes; a ~1.5 KB `.rdc` file indicates an empty warmup frame (increase `--skip-frames`).
 * **Run pure-Dart unit tests** (diff engine and Metal adapter parsers):

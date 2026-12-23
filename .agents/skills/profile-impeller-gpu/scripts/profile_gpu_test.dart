@@ -6,6 +6,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'apple_xctrace.dart';
+import 'html_report.dart';
 import 'perfetto_config.dart';
 import 'trace_summary.dart';
 
@@ -544,6 +545,194 @@ void _testXctraceXmlParsingAndSummary() {
   _expect((diff['gpu_stage_deltas'] as List).isEmpty, 'identical xctrace diff should be empty');
 }
 
+Future<void> _testHtmlReports() async {
+  final summary = buildTraceSummary(
+    tracePath: '/tmp/<script>alert(1)</script>_before.pftrace',
+    traceDurationMs: 5000.0,
+    packageFilter: 'com.example."quoted"<app>',
+    gpuStageRows: <Map<String, String>>[
+      {
+        'stage_name': 'Binning',
+        'ts_ns': '1000000',
+        'dur_ns': '2000000',
+        'submission_id': '7',
+        'render_target': '0x10',
+      },
+      {
+        'stage_name': 'Render <Pass>',
+        'ts_ns': '3000000',
+        'dur_ns': '11000000',
+        'submission_id': '7',
+        'render_target': '0x10',
+      },
+      {
+        'stage_name': 'Blit',
+        'ts_ns': '15000000',
+        'dur_ns': '1500000',
+        'submission_id': '8',
+      },
+    ],
+    rasterSliceRows: <Map<String, String>>[
+      {'slice_name': 'GPURasterizer::Draw', 'ts_ns': '1000000', 'dur_ns': '6000000'},
+      {'slice_name': 'GPURasterizer::Draw', 'ts_ns': '17000000', 'dur_ns': '12000000'},
+      {'slice_name': 'GPURasterizer::Draw', 'ts_ns': '33000000', 'dur_ns': '19000000'},
+    ],
+    frameTimelineRows: <Map<String, String>>[
+      {'dur_ns': '8000000', 'jank_type': 'None', 'jank_tag': 'No Jank'},
+      {'dur_ns': '18000000', 'jank_type': 'App Deadline Missed', 'jank_tag': 'Self Jank'},
+    ],
+    gpuCounterRows: <Map<String, String>>[
+      {
+        'counter_name': 'gpufreq',
+        'unit': 'MHz',
+        'sample_count': '50',
+        'min_val': '600.0',
+        'avg_val': '650.0',
+        'max_val': '700.0',
+      },
+    ],
+  );
+
+  final summaryHtml = renderSummaryHtmlReport(summary);
+  _expect(summaryHtml.contains('<!DOCTYPE html>'), 'summary HTML should start with doctype');
+  _expect(summaryHtml.contains('<svg '), 'summary HTML should contain inline SVG');
+  _expect(summaryHtml.contains('120 Hz (8.33 ms)'), 'summary HTML missing 120 Hz budget line');
+  _expect(summaryHtml.contains('60 Hz (16.67 ms)'), 'summary HTML missing 60 Hz budget line');
+  _expect(summaryHtml.contains('Submission #7'), 'summary HTML missing stacked submission breakdown');
+  _expect(summaryHtml.contains('App Deadline Missed'), 'summary HTML missing FrameTimeline jank type');
+  _expect(summaryHtml.contains('gpufreq'), 'summary HTML missing gpufreq counter highlight');
+  _expect(!summaryHtml.contains('<script>alert(1)</script>'), 'raw script tag must be escaped');
+  _expect(summaryHtml.contains('&lt;script&gt;alert(1)&lt;/script&gt;'), 'escaped script tag expected');
+  _expect(summaryHtml.contains('Render &lt;Pass&gt;'), 'escaped stage name expected');
+  _expect(!summaryHtml.contains('https://'), 'HTML report must be self-contained offline');
+
+  // Diff with large DVFS / gpufreq drop -> critical warning banner.
+  final throttledCandidate = buildTraceSummary(
+    tracePath: '/tmp/after.pftrace',
+    traceDurationMs: 5000.0,
+    gpuStageRows: <Map<String, String>>[
+      {'stage_name': 'Binning', 'ts_ns': '1000000', 'dur_ns': '2500000'},
+      {'stage_name': 'Render <Pass>', 'ts_ns': '4000000', 'dur_ns': '15000000'},
+    ],
+    rasterSliceRows: <Map<String, String>>[
+      {'slice_name': 'GPURasterizer::Draw', 'ts_ns': '1000000', 'dur_ns': '14000000'},
+    ],
+    gpuCounterRows: <Map<String, String>>[
+      {
+        'counter_name': 'gpufreq',
+        'unit': 'MHz',
+        'sample_count': '50',
+        'min_val': '450.0',
+        'avg_val': '500.0',
+        'max_val': '550.0',
+      },
+    ],
+  );
+  final dvfsDiff = diffTraceSummaries(summary, throttledCandidate);
+  final dvfsStatus = analyzeDvfsStability(dvfsDiff);
+  _expect(dvfsStatus['status'] == 'critical', 'expected critical DVFS shift, got $dvfsStatus');
+
+  final diffHtml = renderDiffHtmlReport(dvfsDiff);
+  _expect(diffHtml.contains('data-dvfs-status="critical"'), 'diff HTML missing critical DVFS badge');
+  _expect(diffHtml.contains('DVFS Warning'), 'diff HTML missing DVFS warning text');
+  _expect(diffHtml.contains('<svg '), 'diff HTML missing inline SVG delta charts');
+  _expect(!diffHtml.contains('<script>alert(1)</script>'), 'diff HTML must escape trace path');
+
+  // Diff with stable gpufreq (< 5% shift) -> stable badge.
+  final stableCandidate = jsonDecode(jsonEncode(summary)) as Map<String, dynamic>;
+  ((stableCandidate['gpu_counters'] as List)[0] as Map<String, dynamic>)['mean'] = 660.0;
+  final stableDiff = diffTraceSummaries(summary, stableCandidate);
+  final stableHtml = renderDiffHtmlReport(stableDiff);
+  _expect(stableHtml.contains('data-dvfs-status="stable"'), 'expected stable DVFS badge');
+
+  // Locked identical gpufreq (650 vs 650 MHz) -> still stable even with empty gpu_counter_deltas.
+  final lockedDiff = diffTraceSummaries(summary, summary);
+  _expect((lockedDiff['gpu_counter_deltas'] as List).isEmpty, 'identical diff should keep empty gpu_counter_deltas');
+  final lockedStatus = analyzeDvfsStability(lockedDiff);
+  _expect(lockedStatus['status'] == 'stable', 'locked identical clocks must report stable, got $lockedStatus');
+
+  // One-sided missing gpufreq (missing from baseline or missing from candidate) -> unknown.
+  final noFreqSummary = jsonDecode(jsonEncode(summary)) as Map<String, dynamic>;
+  noFreqSummary['gpu_counters'] = <dynamic>[];
+  final missingBaseStatus = analyzeDvfsStability(diffTraceSummaries(noFreqSummary, summary));
+  final missingCandStatus = analyzeDvfsStability(diffTraceSummaries(summary, noFreqSummary));
+  _expect(missingBaseStatus['status'] == 'unknown', 'missing baseline gpufreq must be unknown, got $missingBaseStatus');
+  _expect(missingCandStatus['status'] == 'unknown', 'missing candidate gpufreq must be unknown, got $missingCandStatus');
+
+  // Cycle counters must not trigger DVFS detection.
+  _expect(!isGpuFrequencyCounter('GPU Clock Cycles', ''), 'GPU Clock Cycles should not match frequency counter');
+  _expect(isGpuFrequencyCounter('gpufreq', 'MHz'), 'gpufreq should match frequency counter');
+
+  // Positive counter delta includes '+' sign.
+  final busyBase = buildTraceSummary(
+    tracePath: '/tmp/b.pftrace',
+    traceDurationMs: 1000.0,
+    gpuStageRows: const <Map<String, String>>[],
+    rasterSliceRows: const <Map<String, String>>[],
+    gpuCounterRows: const <Map<String, String>>[
+      {'counter_name': 'GPU Busy', 'unit': '%', 'sample_count': '10', 'min_val': '10', 'avg_val': '30', 'max_val': '50'},
+    ],
+  );
+  final busyCand = buildTraceSummary(
+    tracePath: '/tmp/c.pftrace',
+    traceDurationMs: 1000.0,
+    gpuStageRows: const <Map<String, String>>[],
+    rasterSliceRows: const <Map<String, String>>[],
+    gpuCounterRows: const <Map<String, String>>[
+      {'counter_name': 'GPU Busy', 'unit': '%', 'sample_count': '10', 'min_val': '20', 'avg_val': '45', 'max_val': '65'},
+    ],
+  );
+  final busyDiffHtml = renderDiffHtmlReport(diffTraceSummaries(busyBase, busyCand));
+  _expect(busyDiffHtml.contains('+15 %'), 'positive counter delta should include + sign');
+
+  // CLI end-to-end: `diff --html-out`, `report --html-out`, and unrecognized JSON rejection.
+  final scriptDir = File.fromUri(Platform.script).parent.path;
+  final cliScript = '$scriptDir${Platform.pathSeparator}profile_gpu.dart';
+  final tmpDir = Directory.systemTemp.createTempSync('profile_gpu_html_test_');
+  try {
+    final baseJson = '${tmpDir.path}/base.json';
+    final candJson = '${tmpDir.path}/cand.json';
+    final badJson = '${tmpDir.path}/bad.json';
+    final diffHtmlPath = '${tmpDir.path}/diff.html';
+    final summaryHtmlPath = '${tmpDir.path}/summary.html';
+    File(baseJson).writeAsStringSync(jsonEncode(summary));
+    File(candJson).writeAsStringSync(jsonEncode(throttledCandidate));
+    File(badJson).writeAsStringSync('{}');
+
+    final diffProc = await Process.run(
+      Platform.resolvedExecutable,
+      <String>[cliScript, 'diff', baseJson, candJson, '--html-out', diffHtmlPath],
+    );
+    _expect(
+      diffProc.exitCode == 0 && File(diffHtmlPath).existsSync(),
+      'CLI diff --html-out failed: ${diffProc.stderr}',
+    );
+    _expect(
+      File(diffHtmlPath).readAsStringSync().contains('data-dvfs-status="critical"'),
+      'CLI diff --html-out missing DVFS warning',
+    );
+
+    final reportProc = await Process.run(
+      Platform.resolvedExecutable,
+      <String>[cliScript, 'report', baseJson, '--html-out', summaryHtmlPath],
+    );
+    _expect(
+      reportProc.exitCode == 0 && File(summaryHtmlPath).existsSync(),
+      'CLI report --html-out failed: ${reportProc.stderr}',
+    );
+    final reportOut = jsonDecode(reportProc.stdout as String) as Map<String, dynamic>;
+    _expect(reportOut['report_type'] == 'summarize', 'expected summarize report_type');
+
+    final badProc = await Process.run(
+      Platform.resolvedExecutable,
+      <String>[cliScript, 'report', badJson, '--html-out', '${tmpDir.path}/bad.html'],
+    );
+    _expect(badProc.exitCode != 0, 'CLI report must reject unrecognized JSON');
+  } finally {
+    tmpDir.deleteSync(recursive: true);
+  }
+}
+
 Future<void> main() async {
   _testPbtxGeneration();
   _testCsvParsing();
@@ -551,5 +740,6 @@ Future<void> main() async {
   _testXctraceHelpersAndArgs();
   _testXctraceXmlParsingAndSummary();
   await _testCliDiff();
+  await _testHtmlReports();
   stdout.writeln('All profile_gpu_test checks passed.');
 }
