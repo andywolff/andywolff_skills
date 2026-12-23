@@ -253,6 +253,207 @@ String renderFrameHtmlReport(
   }
 }
 
+({
+  Map<String, Map<String, dynamic>> byId,
+  Map<String, Map<String, dynamic>> byName,
+}) _indexTextures(List<dynamic> textures) {
+  final byId = <String, Map<String, dynamic>>{};
+  final byName = <String, Map<String, dynamic>>{};
+  for (final raw in textures) {
+    final t = _asMap(raw);
+    final id = (t['id'] as String?) ?? '';
+    final name = (t['name'] as String?) ?? '';
+    if (id.isNotEmpty) byId[id] = t;
+    if (name.isNotEmpty) byName[name] = t;
+  }
+  return (byId: byId, byName: byName);
+}
+
+final RegExp _passIndexPngRe = RegExp(r'^pass_(\d+)_(?:eid_(\d+)|clear_only)');
+final RegExp _eidOnlyPngRe = RegExp(r'^(?:final_)?eid_(\d+)');
+
+void _indexSinglePassPng(
+  String rawPath,
+  Map<int, String> pngByEid,
+  Map<int, String> pngByPassIndex, {
+  int? explicitEid,
+}) {
+  final norm = _normalizePath(rawPath);
+  if (explicitEid != null && explicitEid > 0) {
+    pngByEid.putIfAbsent(explicitEid, () => norm);
+  }
+  final base = _basename(norm);
+  final mPass = _passIndexPngRe.firstMatch(base);
+  if (mPass != null) {
+    final pIdx = int.tryParse(mPass.group(1)!);
+    final eidStr = mPass.group(2);
+    final eid = eidStr != null ? int.tryParse(eidStr) : null;
+    if (pIdx != null) pngByPassIndex.putIfAbsent(pIdx, () => norm);
+    if (eid != null && eid > 0) pngByEid.putIfAbsent(eid, () => norm);
+    return;
+  }
+  final mEid = _eidOnlyPngRe.firstMatch(base);
+  if (mEid == null) return;
+  final eid = int.tryParse(mEid.group(1)!);
+  if (eid != null && eid > 0) pngByEid.putIfAbsent(eid, () => norm);
+}
+
+({
+  Map<int, String> byEid,
+  Map<int, String> byPassIndex,
+  List<String> dirPngs,
+}) _indexPassPngs(String? dumpDir, Map<String, dynamic>? dumpJson) {
+  final byEid = <int, String>{};
+  final byPassIndex = <int, String>{};
+  for (final raw in _asList(dumpJson?['exported'])) {
+    final item = _asMap(raw);
+    if (item['saved'] == false) continue;
+    final p = (item['png_path'] as String?) ?? '';
+    if (p.isEmpty || !File(p).existsSync()) continue;
+    final rawEid = item['eid'];
+    _indexSinglePassPng(
+      p,
+      byEid,
+      byPassIndex,
+      explicitEid: rawEid is num ? rawEid.toInt() : null,
+    );
+  }
+  final dirPngs = _listPngsInDir(dumpDir);
+  for (final png in dirPngs) {
+    _indexSinglePassPng(png, byEid, byPassIndex);
+  }
+  return (byEid: byEid, byPassIndex: byPassIndex, dirPngs: dirPngs);
+}
+
+Map<String, dynamic>? _lookupPassTexture(
+  Map<String, dynamic> pass,
+  String label,
+  Map<String, Map<String, dynamic>> texById,
+  Map<String, Map<String, dynamic>> texByName,
+) {
+  final colorTargets = _asList(pass['color_targets']);
+  if (colorTargets.isNotEmpty) {
+    final ct = _asMap(colorTargets.first);
+    final byId = texById[(ct['id'] as String?) ?? ''];
+    if (byId != null) return byId;
+    final byName = texByName[(ct['name'] as String?) ?? ''];
+    if (byName != null) return byName;
+  }
+  return texByName[label];
+}
+
+String _renderDrawDetails(List<dynamic> draws) {
+  if (draws.isEmpty) return '';
+  final sb = StringBuffer()
+    ..writeln('      <details class="draw-details">')
+    ..writeln('        <summary>Draws (${draws.length})</summary>')
+    ..writeln('        <ul class="draw-list">');
+  for (final rawDraw in draws) {
+    final d = _asMap(rawDraw);
+    final markers = _asList(d['markers']).map((m) => m.toString()).join(' / ');
+    final markerHtml = markers.isNotEmpty
+        ? ' <span class="marker-tag">${escapeHtml(markers)}</span>'
+        : '';
+    sb.writeln(
+      '          <li><code>EID ${_asInt(d['eid'])}</code> '
+      '${escapeHtml(d['name'])}$markerHtml</li>',
+    );
+  }
+  sb
+    ..writeln('        </ul>')
+    ..writeln('      </details>');
+  return sb.toString();
+}
+
+String _renderPassCard({
+  required Map<String, dynamic> pass,
+  required int fallbackIndex,
+  required Map<String, Map<String, dynamic>> texById,
+  required Map<String, Map<String, dynamic>> texByName,
+  required Map<int, String> pngByEid,
+  required Map<int, String> pngByPassIndex,
+  required Set<String> matchedPngs,
+  required bool embedImages,
+  required String? htmlOutPath,
+}) {
+  final passIndex = pass.containsKey('index') ? _asInt(pass['index']) : fallbackIndex;
+  final label = (pass['label'] as String?) ?? 'Pass #$passIndex';
+  final startEid = _asInt(pass['start_eid']);
+  final endEid = _asInt(pass['end_eid']);
+  final lastDrawEid = _asInt(pass['last_draw_eid']);
+  final drawCount = _asInt(pass['draw_count']);
+
+  final resFormat = _formatTextureMeta(
+    _lookupPassTexture(pass, label, texById, texByName),
+  );
+  final pngPath = (lastDrawEid > 0 ? pngByEid[lastDrawEid] : null) ??
+      (endEid > 0 ? pngByEid[endEid] : null) ??
+      pngByPassIndex[passIndex];
+  if (pngPath != null) matchedPngs.add(pngPath);
+  final img = _resolveImage(
+    pngPath,
+    embedImages: embedImages,
+    htmlOutPath: htmlOutPath,
+  );
+  final eidText = lastDrawEid > 0
+      ? 'EID $startEid..$endEid (last draw $lastDrawEid)'
+      : (endEid > 0 ? 'EID $startEid..$endEid' : 'EID n/a');
+
+  final sb = StringBuffer()
+    ..writeln('    <article class="pass-card">')
+    ..writeln('      <div class="pass-head">')
+    ..writeln('        <span class="pass-idx">#$passIndex</span>')
+    ..writeln('        <strong class="pass-label" title="${escapeHtml(label)}">${escapeHtml(label)}</strong>')
+    ..writeln('      </div>')
+    ..writeln('      <div class="pass-meta">')
+    ..writeln('        <span>${escapeHtml(eidText)}</span>')
+    ..writeln('        <span>$drawCount draws</span>');
+  if (resFormat.isNotEmpty) {
+    sb.writeln('        <span>${escapeHtml(resFormat)}</span>');
+  }
+  sb.writeln('      </div>');
+
+  if (img != null) {
+    final suffix = resFormat.isNotEmpty ? ' — $resFormat' : '';
+    final caption = '#$passIndex $label — $eidText — $drawCount draws$suffix';
+    sb
+      ..writeln('      <div class="checker-box zoom-trigger" role="button" tabindex="0" data-zoom-caption="${escapeHtml(caption)}">')
+      ..writeln('        <img src="${escapeHtml(img.src)}" alt="${escapeHtml(label)}" loading="lazy">')
+      ..writeln('      </div>');
+  } else {
+    sb.writeln('      <div class="no-img">No dumped PNG matched for this pass</div>');
+  }
+  sb
+    ..write(_renderDrawDetails(_asList(pass['draws'])))
+    ..writeln('    </article>');
+  return sb.toString();
+}
+
+String _renderExtraAttachments(
+  List<String> extraPngs, {
+  required bool embedImages,
+  required String? htmlOutPath,
+}) {
+  if (extraPngs.isEmpty) return '';
+  final sb = StringBuffer()
+    ..writeln('  <h3>Additional Exported Attachments</h3>')
+    ..writeln('  <div class="filmstrip">');
+  for (final p in extraPngs) {
+    final img = _resolveImage(p, embedImages: embedImages, htmlOutPath: htmlOutPath);
+    if (img == null) continue;
+    final name = _basename(p);
+    sb
+      ..writeln('    <article class="pass-card">')
+      ..writeln('      <div class="pass-head"><strong class="pass-label">${escapeHtml(name)}</strong></div>')
+      ..writeln('      <div class="checker-box zoom-trigger" role="button" tabindex="0" data-zoom-caption="${escapeHtml(name)}">')
+      ..writeln('        <img src="${escapeHtml(img.src)}" alt="${escapeHtml(name)}" loading="lazy">')
+      ..writeln('      </div>')
+      ..writeln('    </article>');
+  }
+  sb.writeln('  </div>');
+  return sb.toString();
+}
+
 /// Renders an ordered pass filmstrip and resource report from `overview` JSON
 /// plus optional dumped pass PNGs.
 String renderOverviewHtmlReport(
@@ -272,61 +473,9 @@ String renderOverviewHtmlReport(
   final buffers = _asList(overview['buffers']);
 
   final pageTitle = title ?? 'Impeller Frame Overview - ${_basename(capturePath)}';
-
-  // Index textures by id and name for attachment resolution/format lookup.
-  final texById = <String, Map<String, dynamic>>{};
-  final texByName = <String, Map<String, dynamic>>{};
-  for (final raw in textures) {
-    final t = _asMap(raw);
-    final id = (t['id'] as String?) ?? '';
-    final name = (t['name'] as String?) ?? '';
-    if (id.isNotEmpty) texById[id] = t;
-    if (name.isNotEmpty) texByName[name] = t;
-  }
-
-  // Index available PNGs from dumpJson and/or dumpDir (supporting RenderDoc
-  // `pass_NN_eid_YY_*` and Metal `pass_NN_clear_only_*` filenames).
-  final pngByEid = <int, String>{};
-  final pngByPassIndex = <int, String>{};
+  final texIndex = _indexTextures(textures);
+  final pngIndex = _indexPassPngs(dumpDir, dumpJson);
   final matchedPngs = <String>{};
-  final passIndexRe = RegExp(r'^pass_(\d+)_(?:eid_(\d+)|clear_only)');
-  final eidOnlyRe = RegExp(r'^(?:final_)?eid_(\d+)');
-
-  void indexPngPath(String rawPath, {int? explicitEid}) {
-    final norm = _normalizePath(rawPath);
-    if (explicitEid != null && explicitEid > 0) {
-      pngByEid.putIfAbsent(explicitEid, () => norm);
-    }
-    final base = _basename(norm);
-    final mPass = passIndexRe.firstMatch(base);
-    if (mPass != null) {
-      final pIdx = int.tryParse(mPass.group(1)!);
-      final eidStr = mPass.group(2);
-      final eid = eidStr != null ? int.tryParse(eidStr) : null;
-      if (pIdx != null) pngByPassIndex.putIfAbsent(pIdx, () => norm);
-      if (eid != null && eid > 0) pngByEid.putIfAbsent(eid, () => norm);
-      return;
-    }
-    final mEid = eidOnlyRe.firstMatch(base);
-    if (mEid != null) {
-      final eid = int.tryParse(mEid.group(1)!);
-      if (eid != null && eid > 0) pngByEid.putIfAbsent(eid, () => norm);
-    }
-  }
-
-  for (final raw in _asList(dumpJson?['exported'])) {
-    final item = _asMap(raw);
-    if (item['saved'] == false) continue;
-    final p = (item['png_path'] as String?) ?? '';
-    if (p.isEmpty || !File(p).existsSync()) continue;
-    final rawEid = item['eid'];
-    indexPngPath(p, explicitEid: rawEid is num ? rawEid.toInt() : null);
-  }
-
-  final dirPngs = _listPngsInDir(dumpDir);
-  for (final png in dirPngs) {
-    indexPngPath(png);
-  }
 
   final body = StringBuffer()
     ..writeln('<header class="hero">')
@@ -341,19 +490,13 @@ String renderOverviewHtmlReport(
     ..writeln('  <div class="meta-row">')
     ..writeln('    <span><strong>Capture:</strong> <code title="${escapeHtml(capturePath)}">${escapeHtml(_basename(capturePath))}</code></span>')
     ..writeln('  </div>')
-    ..writeln('</header>');
-
-  // KPI strip
-  body
+    ..writeln('</header>')
     ..writeln('<section class="kpi-grid">')
     ..writeln(_kpiCard('Render Passes', '${_asInt(summary['render_pass_count'])}', '${_asInt(summary['resolve_count'])} resolves'))
     ..writeln(_kpiCard('Draw Calls', '${_asInt(summary['draw_call_count'])}', '${_asInt(summary['clear_count'])} clears / ${_asInt(summary['copy_count'])} copies'))
     ..writeln(_kpiCard('Textures', '${_asInt(summary['texture_count'])}', _fmtBytes(_asInt(summary['total_texture_bytes']))))
     ..writeln(_kpiCard('Buffers', '${_asInt(summary['buffer_count'])}', _fmtBytes(_asInt(summary['total_buffer_bytes']))))
-    ..writeln('</section>');
-
-  // Ordered Pass Filmstrip
-  body
+    ..writeln('</section>')
     ..writeln('<section class="card">')
     ..writeln('  <h2>Ordered Render Pass Filmstrip</h2>')
     ..writeln('  <p class="subtitle">Attachments render on a checkerboard transparency backdrop so alpha and clip bugs stand out. Click any frame to zoom.</p>');
@@ -363,112 +506,31 @@ String renderOverviewHtmlReport(
   } else {
     body.writeln('  <div class="filmstrip">');
     for (var i = 0; i < passes.length; i++) {
-      final pass = _asMap(passes[i]);
-      final passIndex = pass.containsKey('index') ? _asInt(pass['index']) : i;
-      final label = (pass['label'] as String?) ?? 'Pass #$passIndex';
-      final startEid = _asInt(pass['start_eid']);
-      final endEid = _asInt(pass['end_eid']);
-      final lastDrawEid = _asInt(pass['last_draw_eid']);
-      final drawCount = _asInt(pass['draw_count']);
-      final draws = _asList(pass['draws']);
-
-      // Lookup attachment metadata from color_targets -> textures
-      final colorTargets = _asList(pass['color_targets']);
-      Map<String, dynamic>? texInfo;
-      if (colorTargets.isNotEmpty) {
-        final ct = _asMap(colorTargets.first);
-        texInfo = texById[(ct['id'] as String?) ?? ''] ??
-            texByName[(ct['name'] as String?) ?? ''];
-      }
-      texInfo ??= texByName[label];
-
-      final resFormat = _formatTextureMeta(texInfo);
-      final pngPath = (lastDrawEid > 0 ? pngByEid[lastDrawEid] : null) ??
-          (endEid > 0 ? pngByEid[endEid] : null) ??
-          pngByPassIndex[passIndex];
-      if (pngPath != null) matchedPngs.add(pngPath);
-      final img = _resolveImage(
-        pngPath,
+      body.write(_renderPassCard(
+        pass: _asMap(passes[i]),
+        fallbackIndex: i,
+        texById: texIndex.byId,
+        texByName: texIndex.byName,
+        pngByEid: pngIndex.byEid,
+        pngByPassIndex: pngIndex.byPassIndex,
+        matchedPngs: matchedPngs,
         embedImages: embedImages,
         htmlOutPath: htmlOutPath,
-      );
-
-      final eidText = lastDrawEid > 0
-          ? 'EID $startEid..$endEid (last draw $lastDrawEid)'
-          : (endEid > 0 ? 'EID $startEid..$endEid' : 'EID n/a');
-
-      body
-        ..writeln('    <article class="pass-card">')
-        ..writeln('      <div class="pass-head">')
-        ..writeln('        <span class="pass-idx">#$passIndex</span>')
-        ..writeln('        <strong class="pass-label" title="${escapeHtml(label)}">${escapeHtml(label)}</strong>')
-        ..writeln('      </div>')
-        ..writeln('      <div class="pass-meta">')
-        ..writeln('        <span>${escapeHtml(eidText)}</span>')
-        ..writeln('        <span>$drawCount draws</span>');
-      if (resFormat.isNotEmpty) {
-        body.writeln('        <span>${escapeHtml(resFormat)}</span>');
-      }
-      body.writeln('      </div>');
-
-      if (img != null) {
-        final caption = '#$passIndex $label — $eidText — $drawCount draws'
-            '${resFormat.isNotEmpty ? ' — $resFormat' : ''}';
-        body
-          ..writeln('      <div class="checker-box zoom-trigger" role="button" tabindex="0" data-zoom-caption="${escapeHtml(caption)}">')
-          ..writeln('        <img src="${escapeHtml(img.src)}" alt="${escapeHtml(label)}" loading="lazy">')
-          ..writeln('      </div>');
-      } else {
-        body.writeln('      <div class="no-img">No dumped PNG matched for this pass</div>');
-      }
-
-      if (draws.isNotEmpty) {
-        body
-          ..writeln('      <details class="draw-details">')
-          ..writeln('        <summary>Draws (${draws.length})</summary>')
-          ..writeln('        <ul class="draw-list">');
-        for (final rawDraw in draws) {
-          final d = _asMap(rawDraw);
-          final markers = _asList(d['markers']).map((m) => m.toString()).join(' / ');
-          body.writeln(
-            '          <li><code>EID ${_asInt(d['eid'])}</code> '
-            '${escapeHtml(d['name'])}'
-            '${markers.isNotEmpty ? ' <span class="marker-tag">${escapeHtml(markers)}</span>' : ''}'
-            '</li>',
-          );
-        }
-        body
-          ..writeln('        </ul>')
-          ..writeln('      </details>');
-      }
-      body.writeln('    </article>');
+      ));
     }
     body.writeln('  </div>');
   }
 
-  // Extra dumped PNGs not matched to a render pass
-  final extraPngs = dirPngs.where((p) => !matchedPngs.contains(p)).toList();
-  if (extraPngs.isNotEmpty) {
-    body
-      ..writeln('  <h3>Additional Exported Attachments</h3>')
-      ..writeln('  <div class="filmstrip">');
-    for (final p in extraPngs) {
-      final img = _resolveImage(p, embedImages: embedImages, htmlOutPath: htmlOutPath);
-      if (img == null) continue;
-      final name = _basename(p);
-      body
-        ..writeln('    <article class="pass-card">')
-        ..writeln('      <div class="pass-head"><strong class="pass-label">${escapeHtml(name)}</strong></div>')
-        ..writeln('      <div class="checker-box zoom-trigger" role="button" tabindex="0" data-zoom-caption="${escapeHtml(name)}">')
-        ..writeln('        <img src="${escapeHtml(img.src)}" alt="${escapeHtml(name)}" loading="lazy">')
-        ..writeln('      </div>')
-        ..writeln('    </article>');
-    }
-    body.writeln('  </div>');
-  }
-  body.writeln('</section>');
+  final extraPngs =
+      pngIndex.dirPngs.where((p) => !matchedPngs.contains(p)).toList();
+  body
+    ..write(_renderExtraAttachments(
+      extraPngs,
+      embedImages: embedImages,
+      htmlOutPath: htmlOutPath,
+    ))
+    ..writeln('</section>');
 
-  // Textures & Buffers tables
   if (textures.isNotEmpty) {
     body
       ..writeln('<section class="card">')
@@ -485,6 +547,57 @@ String renderOverviewHtmlReport(
   }
 
   return _wrapHtmlDocument(pageTitle, body.toString(), includeLightbox: true);
+}
+
+String _renderDumpCard(
+  int index,
+  Map<String, dynamic> item, {
+  required bool embedImages,
+  required String? htmlOutPath,
+}) {
+  final saved = item['saved'] != false;
+  final rawEid = item['eid'];
+  final eidLabel = rawEid is num ? 'EID ${rawEid.toInt()}' : 'EID n/a';
+  final rtIdx = _asInt(item['rt_index']);
+  final texName = (item['texture_name'] as String?) ?? 'RT$rtIdx';
+  final pngPath = (item['png_path'] as String?) ?? '';
+  final img = saved
+      ? _resolveImage(
+          pngPath,
+          embedImages: embedImages,
+          htmlOutPath: htmlOutPath,
+        )
+      : null;
+  final dimsStr = img != null ? '${img.width}x${img.height}' : '';
+  final dimsSuffix = dimsStr.isNotEmpty ? ' — $dimsStr' : '';
+  final caption = '$eidLabel (RT$rtIdx) — $texName$dimsSuffix';
+
+  final sb = StringBuffer()
+    ..writeln('    <article class="pass-card">')
+    ..writeln('      <div class="pass-head">')
+    ..writeln('        <span class="pass-idx">#$index</span>')
+    ..writeln('        <strong class="pass-label" title="${escapeHtml(texName)}">${escapeHtml(texName)}</strong>')
+    ..writeln('      </div>')
+    ..writeln('      <div class="pass-meta">')
+    ..writeln('        <span>${escapeHtml(eidLabel)}</span>')
+    ..writeln('        <span>RT$rtIdx</span>');
+  if (dimsStr.isNotEmpty) {
+    sb.writeln('        <span>${escapeHtml(dimsStr)}</span>');
+  }
+  sb.writeln('      </div>');
+
+  if (img != null) {
+    sb
+      ..writeln('      <div class="checker-box zoom-trigger" role="button" tabindex="0" data-zoom-caption="${escapeHtml(caption)}">')
+      ..writeln('        <img src="${escapeHtml(img.src)}" alt="${escapeHtml(texName)}" loading="lazy">')
+      ..writeln('      </div>');
+  } else if (!saved) {
+    sb.writeln('      <div class="no-img">Attachment export failed (saved: false)</div>');
+  } else {
+    sb.writeln('      <div class="no-img">PNG missing or invalid at ${escapeHtml(_basename(pngPath))}</div>');
+  }
+  sb.writeln('    </article>');
+  return sb.toString();
 }
 
 /// Renders a standalone filmstrip report directly from a `dump` JSON output.
@@ -519,51 +632,95 @@ String renderDumpHtmlReport(
   } else {
     body.writeln('  <div class="filmstrip">');
     for (var i = 0; i < exported.length; i++) {
-      final item = _asMap(exported[i]);
-      final saved = item['saved'] != false;
-      final rawEid = item['eid'];
-      final eidLabel = rawEid is num ? 'EID ${rawEid.toInt()}' : 'EID n/a';
-      final rtIdx = _asInt(item['rt_index']);
-      final texName = (item['texture_name'] as String?) ?? 'RT$rtIdx';
-      final pngPath = (item['png_path'] as String?) ?? '';
-      final img = saved
-          ? _resolveImage(
-              pngPath,
-              embedImages: embedImages,
-              htmlOutPath: htmlOutPath,
-            )
-          : null;
-      final dimsStr = img != null ? '${img.width}x${img.height}' : '';
-      final caption = '$eidLabel (RT$rtIdx) — $texName${dimsStr.isNotEmpty ? ' — $dimsStr' : ''}';
-      body
-        ..writeln('    <article class="pass-card">')
-        ..writeln('      <div class="pass-head">')
-        ..writeln('        <span class="pass-idx">#$i</span>')
-        ..writeln('        <strong class="pass-label" title="${escapeHtml(texName)}">${escapeHtml(texName)}</strong>')
-        ..writeln('      </div>')
-        ..writeln('      <div class="pass-meta">')
-        ..writeln('        <span>${escapeHtml(eidLabel)}</span>')
-        ..writeln('        <span>RT$rtIdx</span>');
-      if (dimsStr.isNotEmpty) {
-        body.writeln('        <span>${escapeHtml(dimsStr)}</span>');
-      }
-      body.writeln('      </div>');
-      if (img != null) {
-        body
-          ..writeln('      <div class="checker-box zoom-trigger" role="button" tabindex="0" data-zoom-caption="${escapeHtml(caption)}">')
-          ..writeln('        <img src="${escapeHtml(img.src)}" alt="${escapeHtml(texName)}" loading="lazy">')
-          ..writeln('      </div>');
-      } else if (!saved) {
-        body.writeln('      <div class="no-img">Attachment export failed (saved: false)</div>');
-      } else {
-        body.writeln('      <div class="no-img">PNG missing or invalid at ${escapeHtml(_basename(pngPath))}</div>');
-      }
-      body.writeln('    </article>');
+      body.write(_renderDumpCard(
+        i,
+        _asMap(exported[i]),
+        embedImages: embedImages,
+        htmlOutPath: htmlOutPath,
+      ));
     }
     body.writeln('  </div>');
   }
   body.writeln('</section>');
   return _wrapHtmlDocument(pageTitle, body.toString(), includeLightbox: true);
+}
+
+String _renderPassAndDrawDeltasSection(
+  List<dynamic> passDeltas,
+  List<dynamic> drawByPass,
+  List<dynamic> drawByMarker,
+) {
+  final sb = StringBuffer()
+    ..writeln('<section class="card">')
+    ..writeln('  <h2>Pass &amp; Draw Count Deltas</h2>');
+  if (passDeltas.isEmpty && drawByPass.isEmpty && drawByMarker.isEmpty) {
+    sb
+      ..writeln('  <p class="empty">No render pass or draw count differences detected.</p>')
+      ..writeln('</section>');
+    return sb.toString();
+  }
+  if (passDeltas.isNotEmpty) {
+    sb
+      ..writeln('  <h3>Added / Removed Render Passes</h3>')
+      ..writeln(_renderCountDeltaTable(
+        passDeltas,
+        labelKey: 'label',
+        baseKey: 'baseline_count',
+        candKey: 'candidate_count',
+        headerLabel: 'Pass Label',
+      ));
+  }
+  if (drawByPass.isNotEmpty) {
+    sb
+      ..writeln('  <h3>Draw Deltas by Render Pass</h3>')
+      ..writeln(_renderCountDeltaTable(
+        drawByPass,
+        labelKey: 'label',
+        baseKey: 'baseline_draws',
+        candKey: 'candidate_draws',
+        headerLabel: 'Pass Label',
+      ));
+  }
+  if (drawByMarker.isNotEmpty) {
+    sb
+      ..writeln('  <h3>Draw Deltas by Impeller Marker</h3>')
+      ..writeln(_renderCountDeltaTable(
+        drawByMarker,
+        labelKey: 'marker',
+        baseKey: 'baseline_draws',
+        candKey: 'candidate_draws',
+        headerLabel: 'Marker',
+      ));
+  }
+  sb.writeln('</section>');
+  return sb.toString();
+}
+
+String _renderMemoryDeltasSection(
+  List<dynamic> texDeltas,
+  List<dynamic> bufDeltas,
+) {
+  final sb = StringBuffer()
+    ..writeln('<section class="card">')
+    ..writeln('  <h2>Texture &amp; Buffer Memory Deltas</h2>');
+  if (texDeltas.isEmpty && bufDeltas.isEmpty) {
+    sb
+      ..writeln('  <p class="empty">No texture or buffer byte-size changes detected.</p>')
+      ..writeln('</section>');
+    return sb.toString();
+  }
+  if (texDeltas.isNotEmpty) {
+    sb
+      ..writeln('  <h3>Texture Memory Deltas</h3>')
+      ..writeln(_renderMemoryDeltaTable(texDeltas));
+  }
+  if (bufDeltas.isNotEmpty) {
+    sb
+      ..writeln('  <h3>Buffer Memory Deltas</h3>')
+      ..writeln(_renderMemoryDeltaTable(bufDeltas));
+  }
+  sb.writeln('</section>');
+  return sb.toString();
 }
 
 /// Renders a visual diff report comparing two Impeller captures with optional
@@ -581,13 +738,7 @@ String renderDiffHtmlReport(
   final candPath = (diff['candidate'] as String?) ?? '';
   final pageTitle = title ??
       'Impeller Frame Diff - ${_basename(basePath)} vs ${_basename(candPath)}';
-
   final summaryDeltas = _asMap(diff['summary_deltas']);
-  final passDeltas = _asList(diff['pass_label_deltas']);
-  final drawByPass = _asList(diff['draw_deltas_by_pass']);
-  final drawByMarker = _asList(diff['draw_deltas_by_marker']);
-  final texDeltas = _asList(diff['texture_deltas']);
-  final bufDeltas = _asList(diff['buffer_deltas']);
 
   final body = StringBuffer()
     ..writeln('<header class="hero">')
@@ -598,10 +749,7 @@ String renderDiffHtmlReport(
     ..writeln('    <span><strong>Baseline:</strong> <code title="${escapeHtml(basePath)}">${escapeHtml(_basename(basePath))}</code></span>')
     ..writeln('    <span><strong>Candidate:</strong> <code title="${escapeHtml(candPath)}">${escapeHtml(_basename(candPath))}</code></span>')
     ..writeln('  </div>')
-    ..writeln('</header>');
-
-  // KPI strip
-  body
+    ..writeln('</header>')
     ..writeln('<section class="kpi-grid">')
     ..writeln(_deltaIntKpi('Render Passes', _asMap(summaryDeltas['render_pass_count'])))
     ..writeln(_deltaIntKpi('Draw Calls', _asMap(summaryDeltas['draw_call_count'])))
@@ -610,7 +758,6 @@ String renderDiffHtmlReport(
     ..writeln(_deltaBytesKpi('Buffer Memory', _asMap(summaryDeltas['total_buffer_bytes'])))
     ..writeln('</section>');
 
-  // Visual Pass Comparison (when dump directories are provided)
   final basePngs = _listPngsInDir(baselineDumpDir);
   final candPngs = _listPngsInDir(candidateDumpDir);
   final heatPngs = _listPngsInDir(heatmapDir);
@@ -629,68 +776,16 @@ String renderDiffHtmlReport(
       ..writeln('</section>');
   }
 
-  // Pass & Draw Deltas
   body
-    ..writeln('<section class="card">')
-    ..writeln('  <h2>Pass &amp; Draw Count Deltas</h2>');
-  if (passDeltas.isEmpty && drawByPass.isEmpty && drawByMarker.isEmpty) {
-    body.writeln('  <p class="empty">No render pass or draw count differences detected.</p>');
-  } else {
-    if (passDeltas.isNotEmpty) {
-      body
-        ..writeln('  <h3>Added / Removed Render Passes</h3>')
-        ..writeln(_renderCountDeltaTable(
-          passDeltas,
-          labelKey: 'label',
-          baseKey: 'baseline_count',
-          candKey: 'candidate_count',
-          headerLabel: 'Pass Label',
-        ));
-    }
-    if (drawByPass.isNotEmpty) {
-      body
-        ..writeln('  <h3>Draw Deltas by Render Pass</h3>')
-        ..writeln(_renderCountDeltaTable(
-          drawByPass,
-          labelKey: 'label',
-          baseKey: 'baseline_draws',
-          candKey: 'candidate_draws',
-          headerLabel: 'Pass Label',
-        ));
-    }
-    if (drawByMarker.isNotEmpty) {
-      body
-        ..writeln('  <h3>Draw Deltas by Impeller Marker</h3>')
-        ..writeln(_renderCountDeltaTable(
-          drawByMarker,
-          labelKey: 'marker',
-          baseKey: 'baseline_draws',
-          candKey: 'candidate_draws',
-          headerLabel: 'Marker',
-        ));
-    }
-  }
-  body.writeln('</section>');
-
-  // Memory Deltas
-  body
-    ..writeln('<section class="card">')
-    ..writeln('  <h2>Texture &amp; Buffer Memory Deltas</h2>');
-  if (texDeltas.isEmpty && bufDeltas.isEmpty) {
-    body.writeln('  <p class="empty">No texture or buffer byte-size changes detected.</p>');
-  } else {
-    if (texDeltas.isNotEmpty) {
-      body
-        ..writeln('  <h3>Texture Memory Deltas</h3>')
-        ..writeln(_renderMemoryDeltaTable(texDeltas));
-    }
-    if (bufDeltas.isNotEmpty) {
-      body
-        ..writeln('  <h3>Buffer Memory Deltas</h3>')
-        ..writeln(_renderMemoryDeltaTable(bufDeltas));
-    }
-  }
-  body.writeln('</section>');
+    ..write(_renderPassAndDrawDeltasSection(
+      _asList(diff['pass_label_deltas']),
+      _asList(diff['draw_deltas_by_pass']),
+      _asList(diff['draw_deltas_by_marker']),
+    ))
+    ..write(_renderMemoryDeltasSection(
+      _asList(diff['texture_deltas']),
+      _asList(diff['buffer_deltas']),
+    ));
 
   return _wrapHtmlDocument(
     pageTitle,
@@ -698,6 +793,93 @@ String renderDiffHtmlReport(
     includeLightbox: true,
     includeSliderJs: basePngs.isNotEmpty && candPngs.isNotEmpty,
   );
+}
+
+String _renderCrosshairStage({
+  required ({String src, int width, int height})? img,
+  required int x,
+  required int y,
+  required String texName,
+}) {
+  if (img == null) {
+    return '  <p class="empty">No target attachment PNG was supplied (pass <code>--image &lt;attachment.png&gt;</code> to render the crosshair overlay on the framebuffer image).</p>';
+  }
+  final imgW = img.width;
+  final imgH = img.height;
+  final minDim = math.min(imgW, imgH).toDouble();
+  final cx = x + 0.5;
+  final cy = y + 0.5;
+  final radius = math.max(2.5, minDim * 0.02);
+  final strokeW = math.max(0.75, minDim * 0.003);
+  final dashA = (strokeW * 4.0).toStringAsFixed(1);
+  final dashB = (strokeW * 2.5).toStringAsFixed(1);
+  final fontSize = math.max(6.0, minDim * 0.032).clamp(6.0, 28.0);
+  final labelText = '($x, $y)';
+  final boxW = math.min(imgW - 4.0, labelText.length * fontSize * 0.65 + fontSize * 0.8);
+  final boxH = fontSize * 1.5;
+  final labelX = (cx + radius + fontSize * 0.5 + boxW < imgW)
+      ? cx + radius + fontSize * 0.5
+      : math.max(2.0, cx - radius - fontSize * 0.5 - boxW);
+  final labelY = (cy - boxH - 4.0 > 0)
+      ? cy - boxH - 4.0
+      : math.min(imgH - boxH - 2.0, cy + radius + 4.0);
+  return '''
+  <p class="subtitle">Attachment dimensions: ${imgW}x$imgH. Crosshair centered at pixel ($x, $y).</p>
+  <div class="crosshair-stage checker-box" data-crosshair-x="$x" data-crosshair-y="$y">
+    <img src="${escapeHtml(img.src)}" alt="${escapeHtml(texName)}" width="$imgW" height="$imgH">
+    <svg class="crosshair-svg" viewBox="0 0 $imgW $imgH" preserveAspectRatio="none" aria-label="Crosshair at ($x, $y)">
+      <line x1="${cx.toStringAsFixed(1)}" y1="0" x2="${cx.toStringAsFixed(1)}" y2="$imgH" stroke="#ff00ff" stroke-width="${strokeW.toStringAsFixed(2)}" stroke-dasharray="$dashA $dashB"/>
+      <line x1="0" y1="${cy.toStringAsFixed(1)}" x2="$imgW" y2="${cy.toStringAsFixed(1)}" stroke="#ff00ff" stroke-width="${strokeW.toStringAsFixed(2)}" stroke-dasharray="$dashA $dashB"/>
+      <circle cx="${cx.toStringAsFixed(1)}" cy="${cy.toStringAsFixed(1)}" r="${radius.toStringAsFixed(1)}" fill="none" stroke="#ff00ff" stroke-width="${(strokeW * 1.4).toStringAsFixed(2)}"/>
+      <rect x="${labelX.toStringAsFixed(1)}" y="${labelY.toStringAsFixed(1)}" width="${boxW.toStringAsFixed(1)}" height="${boxH.toStringAsFixed(1)}" rx="${(fontSize * 0.25).toStringAsFixed(1)}" fill="rgba(15,23,42,0.85)"/>
+      <text x="${(labelX + fontSize * 0.35).toStringAsFixed(1)}" y="${(labelY + fontSize * 1.1).toStringAsFixed(1)}" fill="#ffffff" font-size="${fontSize.toStringAsFixed(1)}" font-family="monospace">${escapeHtml(labelText)}</text>
+    </svg>
+  </div>''';
+}
+
+String _renderPixelHistoryRow(int index, Map<String, dynamic> ev) {
+  final passed = ev['passed'] == true;
+  final markers = _asList(ev['markers']).map((m) => m.toString()).toList();
+  final failedReasons = _asMap(ev['failed_reasons']);
+  final activeFailures = failedReasons.entries
+      .where((e) => e.value == true)
+      .map((e) => e.key)
+      .toList();
+  final failurePills = activeFailures
+      .map((r) => ' <span class="pill pill-warn">${escapeHtml(r)}</span>')
+      .join();
+  final statusHtml = passed
+      ? '<span class="pill pill-good">PASS</span>'
+      : '<span class="pill pill-bad">FAIL</span>$failurePills';
+  final markerHtml = markers.isNotEmpty
+      ? '<div class="marker-chain">${markers.map(escapeHtml).join(' &rsaquo; ')}</div>'
+      : '';
+  return '      <tr class="${passed ? 'row-pass' : 'row-fail'}">'
+      '<td>$index</td>'
+      '<td><code>${_asInt(ev['eid'])}</code></td>'
+      '<td><strong>${escapeHtml(ev['name'])}</strong>$markerHtml</td>'
+      '<td>$statusHtml</td>'
+      '<td>${_renderPixelSample(_asMap(ev['pre_mod']))}</td>'
+      '<td>${_renderPixelSample(_asMap(ev['shader_out']))}</td>'
+      '<td>${_renderPixelSample(_asMap(ev['post_mod']))}</td>'
+      '</tr>';
+}
+
+String _renderPixelHistoryTimeline(List<dynamic> events, int x, int y) {
+  if (events.isEmpty) {
+    return '  <p class="empty">No draw calls touched pixel ($x, $y).</p>';
+  }
+  final sb = StringBuffer()
+    ..writeln('  <table class="data-table">')
+    ..writeln('    <thead><tr><th>#</th><th>EID</th><th>Draw &amp; Markers</th><th>Status / Tests</th><th>Pre-Mod</th><th>Shader Out</th><th>Post-Mod</th></tr></thead>')
+    ..writeln('    <tbody>');
+  for (var i = 0; i < events.length; i++) {
+    sb.writeln(_renderPixelHistoryRow(i, _asMap(events[i])));
+  }
+  sb
+    ..writeln('    </tbody>')
+    ..writeln('  </table>');
+  return sb.toString();
 }
 
 /// Renders a visual `pixel-history` report overlaying a crosshair at `(x, y)`
@@ -724,7 +906,6 @@ String renderPixelHistoryHtmlReport(
     embedImages: embedImages,
     htmlOutPath: htmlOutPath,
   );
-
   final passedCount = events.where((e) => _asMap(e)['passed'] == true).length;
   final failedCount = events.length - passedCount;
 
@@ -740,97 +921,15 @@ String renderPixelHistoryHtmlReport(
     ..writeln('    <span><strong>Target Texture:</strong> <code>${escapeHtml(texName)}</code></span>')
     ..writeln('    <span><strong>Events:</strong> ${events.length} ($passedCount passed, $failedCount failed)</span>')
     ..writeln('  </div>')
-    ..writeln('</header>');
-
-  // Crosshair overlay card
-  body
+    ..writeln('</header>')
     ..writeln('<section class="card">')
-    ..writeln('  <h2>Target Attachment Crosshair ($x, $y)</h2>');
-
-  if (img != null) {
-    final imgW = img.width;
-    final imgH = img.height;
-    final minDim = math.min(imgW, imgH).toDouble();
-    final cx = x + 0.5;
-    final cy = y + 0.5;
-    final radius = math.max(2.5, minDim * 0.02);
-    final strokeW = math.max(0.75, minDim * 0.003);
-    final dashA = (strokeW * 4.0).toStringAsFixed(1);
-    final dashB = (strokeW * 2.5).toStringAsFixed(1);
-    final fontSize = math.max(6.0, minDim * 0.032).clamp(6.0, 28.0);
-    final labelText = '($x, $y)';
-    final boxW = math.min(imgW - 4.0, labelText.length * fontSize * 0.65 + fontSize * 0.8);
-    final boxH = fontSize * 1.5;
-    final labelX = (cx + radius + fontSize * 0.5 + boxW < imgW)
-        ? cx + radius + fontSize * 0.5
-        : math.max(2.0, cx - radius - fontSize * 0.5 - boxW);
-    final labelY = (cy - boxH - 4.0 > 0)
-        ? cy - boxH - 4.0
-        : math.min(imgH - boxH - 2.0, cy + radius + 4.0);
-    body
-      ..writeln('  <p class="subtitle">Attachment dimensions: ${imgW}x$imgH. Crosshair centered at pixel ($x, $y).</p>')
-      ..writeln('  <div class="crosshair-stage checker-box" data-crosshair-x="$x" data-crosshair-y="$y">')
-      ..writeln('    <img src="${escapeHtml(img.src)}" alt="${escapeHtml(texName)}" width="$imgW" height="$imgH">')
-      ..writeln('    <svg class="crosshair-svg" viewBox="0 0 $imgW $imgH" preserveAspectRatio="none" aria-label="Crosshair at ($x, $y)">')
-      ..writeln('      <line x1="${cx.toStringAsFixed(1)}" y1="0" x2="${cx.toStringAsFixed(1)}" y2="$imgH" stroke="#ff00ff" stroke-width="${strokeW.toStringAsFixed(2)}" stroke-dasharray="$dashA $dashB"/>')
-      ..writeln('      <line x1="0" y1="${cy.toStringAsFixed(1)}" x2="$imgW" y2="${cy.toStringAsFixed(1)}" stroke="#ff00ff" stroke-width="${strokeW.toStringAsFixed(2)}" stroke-dasharray="$dashA $dashB"/>')
-      ..writeln('      <circle cx="${cx.toStringAsFixed(1)}" cy="${cy.toStringAsFixed(1)}" r="${radius.toStringAsFixed(1)}" fill="none" stroke="#ff00ff" stroke-width="${(strokeW * 1.4).toStringAsFixed(2)}"/>')
-      ..writeln('      <rect x="${labelX.toStringAsFixed(1)}" y="${labelY.toStringAsFixed(1)}" width="${boxW.toStringAsFixed(1)}" height="${boxH.toStringAsFixed(1)}" rx="${(fontSize * 0.25).toStringAsFixed(1)}" fill="rgba(15,23,42,0.85)"/>')
-      ..writeln('      <text x="${(labelX + fontSize * 0.35).toStringAsFixed(1)}" y="${(labelY + fontSize * 1.1).toStringAsFixed(1)}" fill="#ffffff" font-size="${fontSize.toStringAsFixed(1)}" font-family="monospace">${escapeHtml(labelText)}</text>')
-      ..writeln('    </svg>')
-      ..writeln('  </div>');
-  } else {
-    body.writeln(
-      '  <p class="empty">No target attachment PNG was supplied (pass <code>--image &lt;attachment.png&gt;</code> to render the crosshair overlay on the framebuffer image).</p>',
-    );
-  }
-  body.writeln('</section>');
-
-  // Ordered draw timeline
-  body
+    ..writeln('  <h2>Target Attachment Crosshair ($x, $y)</h2>')
+    ..writeln(_renderCrosshairStage(img: img, x: x, y: y, texName: texName))
+    ..writeln('</section>')
     ..writeln('<section class="card">')
-    ..writeln('  <h2>Ordered Draw Timeline at ($x, $y)</h2>');
-  if (events.isEmpty) {
-    body.writeln('  <p class="empty">No draw calls touched pixel ($x, $y).</p>');
-  } else {
-    body
-      ..writeln('  <table class="data-table">')
-      ..writeln('    <thead><tr><th>#</th><th>EID</th><th>Draw &amp; Markers</th><th>Status / Tests</th><th>Pre-Mod</th><th>Shader Out</th><th>Post-Mod</th></tr></thead>')
-      ..writeln('    <tbody>');
-    for (var i = 0; i < events.length; i++) {
-      final ev = _asMap(events[i]);
-      final passed = ev['passed'] == true;
-      final markers = _asList(ev['markers']).map((m) => m.toString()).toList();
-      final failedReasons = _asMap(ev['failed_reasons']);
-      final activeFailures = failedReasons.entries
-          .where((e) => e.value == true)
-          .map((e) => e.key)
-          .toList();
-
-      final statusHtml = passed
-          ? '<span class="pill pill-good">PASS</span>'
-          : '<span class="pill pill-bad">FAIL</span>'
-            '${activeFailures.map((r) => ' <span class="pill pill-warn">${escapeHtml(r)}</span>').join()}';
-
-      body.writeln(
-        '      <tr class="${passed ? 'row-pass' : 'row-fail'}">'
-        '<td>$i</td>'
-        '<td><code>${_asInt(ev['eid'])}</code></td>'
-        '<td><strong>${escapeHtml(ev['name'])}</strong>'
-        '${markers.isNotEmpty ? '<div class="marker-chain">${markers.map(escapeHtml).join(' &rsaquo; ')}</div>' : ''}'
-        '</td>'
-        '<td>$statusHtml</td>'
-        '<td>${_renderPixelSample(_asMap(ev['pre_mod']))}</td>'
-        '<td>${_renderPixelSample(_asMap(ev['shader_out']))}</td>'
-        '<td>${_renderPixelSample(_asMap(ev['post_mod']))}</td>'
-        '</tr>',
-      );
-    }
-    body
-      ..writeln('    </tbody>')
-      ..writeln('  </table>');
-  }
-  body.writeln('</section>');
+    ..writeln('  <h2>Ordered Draw Timeline at ($x, $y)</h2>')
+    ..writeln(_renderPixelHistoryTimeline(events, x, y))
+    ..writeln('</section>');
 
   return _wrapHtmlDocument(pageTitle, body.toString());
 }
@@ -945,6 +1044,150 @@ bool _isCropSidecarPng(String pngPath) {
       lower.endsWith('_candidate_crop.png');
 }
 
+({
+  List<String> filtered,
+  Map<String, String> byExact,
+  Map<String, String> byStem,
+  Map<String, String> byPassNum,
+}) _indexHeatmaps(List<String> heatPngs) {
+  final filtered = heatPngs.where((p) => !_isCropSidecarPng(p)).toList();
+  final byExact = <String, String>{};
+  final byStem = <String, String>{};
+  final byPassNum = <String, String>{};
+  final passNumRe = RegExp(r'(pass_\d+)');
+  for (final p in filtered) {
+    final base = _basename(p);
+    byExact.putIfAbsent(base, () => p);
+    byStem.putIfAbsent(_normalizedPassStem(p), () => p);
+    final m = passNumRe.firstMatch(base);
+    if (m != null) byPassNum.putIfAbsent(m.group(1)!, () => p);
+  }
+  return (filtered: filtered, byExact: byExact, byStem: byStem, byPassNum: byPassNum);
+}
+
+String? _resolveHeatmapPath({
+  required String key,
+  required String? bPath,
+  required String? cPath,
+  required int totalKeys,
+  required ({
+    List<String> filtered,
+    Map<String, String> byExact,
+    Map<String, String> byStem,
+    Map<String, String> byPassNum,
+  }) heatIndex,
+}) {
+  if (bPath != null) {
+    final exact = heatIndex.byExact[_basename(bPath)];
+    if (exact != null) return exact;
+  }
+  final byStem = heatIndex.byStem[key];
+  if (byStem != null) return byStem;
+  final samplePath = bPath ?? cPath;
+  final prefix = samplePath != null
+      ? RegExp(r'^(pass_\d+)').firstMatch(_basename(samplePath))?.group(1)
+      : null;
+  if (prefix != null && heatIndex.byPassNum.containsKey(prefix)) {
+    return heatIndex.byPassNum[prefix];
+  }
+  if (heatIndex.filtered.length == 1 && totalKeys == 1) {
+    return heatIndex.filtered.first;
+  }
+  return null;
+}
+
+String _renderMatchedCompareBody({
+  required int index,
+  required String key,
+  required String bPath,
+  required String cPath,
+  required String? hPath,
+  required ({String src, int width, int height}) bImg,
+  required ({String src, int width, int height}) cImg,
+  required ({String src, int width, int height})? hImg,
+}) {
+  final sb = StringBuffer()
+    ..writeln('      <div id="cmp-$index" class="cmp-container mode-side">')
+    ..writeln('        <div class="side-grid">')
+    ..writeln('          <figure><figcaption>Baseline (${escapeHtml(_basename(bPath))})</figcaption><div class="checker-box zoom-trigger" role="button" tabindex="0" data-zoom-caption="Baseline: ${escapeHtml(key)}"><img class="side-base" src="${escapeHtml(bImg.src)}" alt="Baseline ${escapeHtml(key)}"></div></figure>')
+    ..writeln('          <figure><figcaption>Candidate (${escapeHtml(_basename(cPath))})</figcaption><div class="checker-box zoom-trigger" role="button" tabindex="0" data-zoom-caption="Candidate: ${escapeHtml(key)}"><img class="side-cand" src="${escapeHtml(cImg.src)}" alt="Candidate ${escapeHtml(key)}"></div></figure>');
+  if (hImg != null && hPath != null) {
+    sb.writeln(
+      '          <figure><figcaption>Diff Heatmap (${escapeHtml(_basename(hPath))})</figcaption><div class="checker-box zoom-trigger" role="button" tabindex="0" data-zoom-caption="Heatmap: ${escapeHtml(key)}"><img src="${escapeHtml(hImg.src)}" alt="Heatmap ${escapeHtml(key)}"></div></figure>',
+    );
+  }
+  sb
+    ..writeln('        </div>')
+    ..writeln('        <div class="slider-view">')
+    ..writeln('          <div class="slider-stage checker-box">')
+    ..writeln('            <img class="slider-base" alt="Baseline ${escapeHtml(key)}" style="clip-path:inset(0 50% 0 0)">')
+    ..writeln('            <img class="slider-cand" alt="Candidate ${escapeHtml(key)}" style="clip-path:inset(0 0 0 50%)">')
+    ..writeln('            <div class="slider-divider" style="left:50%"></div>')
+    ..writeln('          </div>')
+    ..writeln('          <label class="slider-control"><span>Baseline</span><input type="range" min="0" max="100" value="50" class="cmp-range"><span>Candidate</span></label>')
+    ..writeln('        </div>')
+    ..writeln('      </div>');
+  return sb.toString();
+}
+
+String _renderCompareCard({
+  required int index,
+  required String key,
+  required String? bPath,
+  required String? cPath,
+  required String? hPath,
+  required bool embedImages,
+  required String? htmlOutPath,
+}) {
+  final bImg = _resolveImage(bPath, embedImages: embedImages, htmlOutPath: htmlOutPath);
+  final cImg = _resolveImage(cPath, embedImages: embedImages, htmlOutPath: htmlOutPath);
+  final hImg = _resolveImage(hPath, embedImages: embedImages, htmlOutPath: htmlOutPath);
+  final isMatched = bImg != null && cImg != null;
+  final statusPill = isMatched
+      ? '<span class="pill pill-neutral">MATCHED</span>'
+      : (cImg != null
+          ? '<span class="pill pill-good">ADDED</span>'
+          : '<span class="pill pill-bad">REMOVED</span>');
+
+  final sb = StringBuffer()
+    ..writeln('    <article class="compare-card">')
+    ..writeln('      <div class="compare-head">')
+    ..writeln('        <strong>${escapeHtml(key)}</strong>')
+    ..writeln('        $statusPill');
+  if (isMatched) {
+    sb.writeln(
+      '        <div class="mode-toggle">'
+      '<button type="button" class="mode-btn active" data-target="cmp-$index" data-mode="side">Side-by-Side</button>'
+      '<button type="button" class="mode-btn" data-target="cmp-$index" data-mode="slider">Slider</button>'
+      '</div>',
+    );
+  }
+  sb.writeln('      </div>');
+
+  if (isMatched) {
+    sb.write(_renderMatchedCompareBody(
+      index: index,
+      key: key,
+      bPath: bPath!,
+      cPath: cPath!,
+      hPath: hPath,
+      bImg: bImg,
+      cImg: cImg,
+      hImg: hImg,
+    ));
+  } else if (cImg != null) {
+    sb.writeln(
+      '      <div class="checker-box zoom-trigger" role="button" tabindex="0" data-zoom-caption="Added: ${escapeHtml(key)}"><img src="${escapeHtml(cImg.src)}" alt="Added ${escapeHtml(key)}"></div>',
+    );
+  } else if (bImg != null) {
+    sb.writeln(
+      '      <div class="checker-box zoom-trigger" role="button" tabindex="0" data-zoom-caption="Removed: ${escapeHtml(key)}"><img src="${escapeHtml(bImg.src)}" alt="Removed ${escapeHtml(key)}"></div>',
+    );
+  }
+  sb.writeln('    </article>');
+  return sb.toString();
+}
+
 String _renderVisualPassComparisons(
   List<String> basePngs,
   List<String> candPngs,
@@ -954,101 +1197,35 @@ String _renderVisualPassComparisons(
 }) {
   final baseMap = _indexDumpPngsByOccurrence(basePngs);
   final candMap = _indexDumpPngsByOccurrence(candPngs);
-
-  final filteredHeatPngs = heatPngs.where((p) => !_isCropSidecarPng(p)).toList();
-  final heatByExact = <String, String>{};
-  final heatByStem = <String, String>{};
-  final heatByPassNum = <String, String>{};
-  for (final p in filteredHeatPngs) {
-    final base = _basename(p);
-    heatByExact.putIfAbsent(base, () => p);
-    heatByStem.putIfAbsent(_normalizedPassStem(p), () => p);
-    final m = RegExp(r'(pass_\d+)').firstMatch(base);
-    if (m != null) heatByPassNum.putIfAbsent(m.group(1)!, () => p);
-  }
-
+  final heatIndex = _indexHeatmaps(heatPngs);
   final keys = <String>[
     ...baseMap.keys,
     for (final k in candMap.keys)
       if (!baseMap.containsKey(k)) k,
   ];
-  final sb = StringBuffer()..writeln('  <div class="compare-list">');
 
+  final sb = StringBuffer()..writeln('  <div class="compare-list">');
   for (var i = 0; i < keys.length; i++) {
     final key = keys[i];
     final bPath = baseMap[key];
     final cPath = candMap[key];
-    final passPrefix = bPath != null
-        ? RegExp(r'^(pass_\d+)').firstMatch(_basename(bPath))?.group(1)
-        : (cPath != null
-            ? RegExp(r'^(pass_\d+)').firstMatch(_basename(cPath))?.group(1)
-            : null);
-    final hPath = (bPath != null ? heatByExact[_basename(bPath)] : null) ??
-        heatByStem[key] ??
-        (passPrefix != null ? heatByPassNum[passPrefix] : null) ??
-        (filteredHeatPngs.length == 1 && keys.length == 1
-            ? filteredHeatPngs.first
-            : null);
-
-    final bImg = _resolveImage(bPath, embedImages: embedImages, htmlOutPath: htmlOutPath);
-    final cImg = _resolveImage(cPath, embedImages: embedImages, htmlOutPath: htmlOutPath);
-    final hImg = _resolveImage(hPath, embedImages: embedImages, htmlOutPath: htmlOutPath);
-
-    final statusPill = bImg != null && cImg != null
-        ? '<span class="pill pill-neutral">MATCHED</span>'
-        : (cImg != null
-            ? '<span class="pill pill-good">ADDED</span>'
-            : '<span class="pill pill-bad">REMOVED</span>');
-
-    sb
-      ..writeln('    <article class="compare-card">')
-      ..writeln('      <div class="compare-head">')
-      ..writeln('        <strong>${escapeHtml(key)}</strong>')
-      ..writeln('        $statusPill');
-    if (bImg != null && cImg != null) {
-      sb.writeln(
-        '        <div class="mode-toggle">'
-        '<button type="button" class="mode-btn active" data-target="cmp-$i" data-mode="side">Side-by-Side</button>'
-        '<button type="button" class="mode-btn" data-target="cmp-$i" data-mode="slider">Slider</button>'
-        '</div>',
-      );
-    }
-    sb.writeln('      </div>');
-
-    if (bImg != null && cImg != null) {
-      sb
-        ..writeln('      <div id="cmp-$i" class="cmp-container mode-side">')
-        ..writeln('        <div class="side-grid">')
-        ..writeln('          <figure><figcaption>Baseline (${escapeHtml(_basename(bPath!))})</figcaption><div class="checker-box zoom-trigger" role="button" tabindex="0" data-zoom-caption="Baseline: ${escapeHtml(key)}"><img class="side-base" src="${escapeHtml(bImg.src)}" alt="Baseline ${escapeHtml(key)}"></div></figure>')
-        ..writeln('          <figure><figcaption>Candidate (${escapeHtml(_basename(cPath!))})</figcaption><div class="checker-box zoom-trigger" role="button" tabindex="0" data-zoom-caption="Candidate: ${escapeHtml(key)}"><img class="side-cand" src="${escapeHtml(cImg.src)}" alt="Candidate ${escapeHtml(key)}"></div></figure>');
-      if (hImg != null) {
-        sb.writeln(
-          '          <figure><figcaption>Diff Heatmap (${escapeHtml(_basename(hPath!))})</figcaption><div class="checker-box zoom-trigger" role="button" tabindex="0" data-zoom-caption="Heatmap: ${escapeHtml(key)}"><img src="${escapeHtml(hImg.src)}" alt="Heatmap ${escapeHtml(key)}"></div></figure>',
-        );
-      }
-      sb
-        ..writeln('        </div>')
-        ..writeln('        <div class="slider-view">')
-        ..writeln('          <div class="slider-stage checker-box">')
-        ..writeln('            <img class="slider-base" alt="Baseline ${escapeHtml(key)}" style="clip-path:inset(0 50% 0 0)">')
-        ..writeln('            <img class="slider-cand" alt="Candidate ${escapeHtml(key)}" style="clip-path:inset(0 0 0 50%)">')
-        ..writeln('            <div class="slider-divider" style="left:50%"></div>')
-        ..writeln('          </div>')
-        ..writeln('          <label class="slider-control"><span>Baseline</span><input type="range" min="0" max="100" value="50" class="cmp-range"><span>Candidate</span></label>')
-        ..writeln('        </div>')
-        ..writeln('      </div>');
-    } else if (cImg != null) {
-      sb.writeln(
-        '      <div class="checker-box zoom-trigger" role="button" tabindex="0" data-zoom-caption="Added: ${escapeHtml(key)}"><img src="${escapeHtml(cImg.src)}" alt="Added ${escapeHtml(key)}"></div>',
-      );
-    } else if (bImg != null) {
-      sb.writeln(
-        '      <div class="checker-box zoom-trigger" role="button" tabindex="0" data-zoom-caption="Removed: ${escapeHtml(key)}"><img src="${escapeHtml(bImg.src)}" alt="Removed ${escapeHtml(key)}"></div>',
-      );
-    }
-    sb.writeln('    </article>');
+    final hPath = _resolveHeatmapPath(
+      key: key,
+      bPath: bPath,
+      cPath: cPath,
+      totalKeys: keys.length,
+      heatIndex: heatIndex,
+    );
+    sb.write(_renderCompareCard(
+      index: i,
+      key: key,
+      bPath: bPath,
+      cPath: cPath,
+      hPath: hPath,
+      embedImages: embedImages,
+      htmlOutPath: htmlOutPath,
+    ));
   }
-
   sb.writeln('  </div>');
   return sb.toString();
 }

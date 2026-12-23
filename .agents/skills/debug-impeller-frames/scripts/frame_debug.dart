@@ -927,69 +927,73 @@ Future<int> _run(List<String> rawArgs) async {
       return 0;
 
     case 'report':
-      final parsed = _parseArgs(
-        cmdArgs,
-        valueOptions: {
-          'html-out',
-          'dump-dir',
-          'dump-json',
-          'baseline-dump',
-          'candidate-dump',
-          'heatmap-dir',
-          'image',
-          'title',
-          'json-out',
-        },
-        flagOptions: {'link-images'},
-      );
-      if (parsed.positionals.length != 1) {
-        throw _UsageException('report requires <input.json>');
-      }
-      final htmlOut = parsed.options['html-out'];
-      if (htmlOut == null || htmlOut.isEmpty) {
-        throw _UsageException('report requires --html-out <file.html>');
-      }
-      _requireDirIfPresent(parsed.options['dump-dir'], '--dump-dir');
-      _requireFileIfPresent(parsed.options['dump-json'], '--dump-json');
-      _requireDirIfPresent(parsed.options['baseline-dump'], '--baseline-dump');
-      _requireDirIfPresent(parsed.options['candidate-dump'], '--candidate-dump');
-      _requireDirIfPresent(parsed.options['heatmap-dir'], '--heatmap-dir');
-      _requireFileIfPresent(parsed.options['image'], '--image');
-      final inputPath = parsed.positionals[0];
-      final payload = _readJsonMap(inputPath);
-      final reportType = html_report.detectReportType(payload);
-      if (reportType == null) {
-        throw StateError(
-          'Unrecognized frame debug JSON in $inputPath: expected overview, '
-          'dump, diff, or pixel-history output.',
-        );
-      }
-      final dumpJsonPath = parsed.options['dump-json'];
-      final dumpJson = dumpJsonPath != null && dumpJsonPath.isNotEmpty
-          ? _readJsonMap(dumpJsonPath)
-          : null;
-      final html = html_report.renderFrameHtmlReport(
-        payload,
-        title: parsed.options['title'],
-        dumpDir: parsed.options['dump-dir'],
-        dumpJson: dumpJson,
-        baselineDumpDir: parsed.options['baseline-dump'],
-        candidateDumpDir: parsed.options['candidate-dump'],
-        heatmapDir: parsed.options['heatmap-dir'],
-        imagePath: parsed.options['image'],
-        embedImages: !parsed.flags.contains('link-images'),
-        htmlOutPath: htmlOut,
-      );
-      _writeHtmlOut(htmlOut, html);
-      _emitJson({
-        'schema_version': 1,
-        'report_type': reportType,
-        'input_path': File(inputPath).absolute.path,
-        'html_out': File(htmlOut).absolute.path,
-      }, parsed.options['json-out']);
-      return 0;
+      return _handleReport(cmdArgs);
 
     default:
       throw _UsageException('Unknown command: $command');
   }
+}
+
+int _handleReport(List<String> cmdArgs) {
+  final parsed = _parseArgs(
+    cmdArgs,
+    valueOptions: {
+      'html-out',
+      'dump-dir',
+      'dump-json',
+      'baseline-dump',
+      'candidate-dump',
+      'heatmap-dir',
+      'image',
+      'title',
+      'json-out',
+    },
+    flagOptions: {'link-images'},
+  );
+  if (parsed.positionals.length != 1) {
+    throw _UsageException('report requires <input.json>');
+  }
+  final htmlOut = parsed.options['html-out'];
+  if (htmlOut == null || htmlOut.isEmpty) {
+    throw _UsageException('report requires --html-out <file.html>');
+  }
+  _requireDirIfPresent(parsed.options['dump-dir'], '--dump-dir');
+  _requireFileIfPresent(parsed.options['dump-json'], '--dump-json');
+  _requireDirIfPresent(parsed.options['baseline-dump'], '--baseline-dump');
+  _requireDirIfPresent(parsed.options['candidate-dump'], '--candidate-dump');
+  _requireDirIfPresent(parsed.options['heatmap-dir'], '--heatmap-dir');
+  _requireFileIfPresent(parsed.options['image'], '--image');
+  final inputPath = parsed.positionals[0];
+  final payload = _readJsonMap(inputPath);
+  final reportType = html_report.detectReportType(payload);
+  if (reportType == null) {
+    throw StateError(
+      'Unrecognized frame debug JSON in $inputPath: expected overview, '
+      'dump, diff, or pixel-history output.',
+    );
+  }
+  final dumpJsonPath = parsed.options['dump-json'];
+  final dumpJson = dumpJsonPath != null && dumpJsonPath.isNotEmpty
+      ? _readJsonMap(dumpJsonPath)
+      : null;
+  final html = html_report.renderFrameHtmlReport(
+    payload,
+    title: parsed.options['title'],
+    dumpDir: parsed.options['dump-dir'],
+    dumpJson: dumpJson,
+    baselineDumpDir: parsed.options['baseline-dump'],
+    candidateDumpDir: parsed.options['candidate-dump'],
+    heatmapDir: parsed.options['heatmap-dir'],
+    imagePath: parsed.options['image'],
+    embedImages: !parsed.flags.contains('link-images'),
+    htmlOutPath: htmlOut,
+  );
+  _writeHtmlOut(htmlOut, html);
+  _emitJson({
+    'schema_version': 1,
+    'report_type': reportType,
+    'input_path': File(inputPath).absolute.path,
+    'html_out': File(htmlOut).absolute.path,
+  }, parsed.options['json-out']);
+  return 0;
 }

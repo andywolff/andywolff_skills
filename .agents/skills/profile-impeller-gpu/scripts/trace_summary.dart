@@ -182,6 +182,39 @@ Map<String, dynamic> buildTraceSummary({
   };
 }
 
+List<Map<String, dynamic>> _buildSlowestSubmissions(
+  Map<String, Map<String, double>> bySubmission,
+  Map<String, double> submissionTotals,
+  int topSlowestCount,
+) {
+  final sortedSubs = submissionTotals.keys.toList()
+    ..sort((a, b) => submissionTotals[b]!.compareTo(submissionTotals[a]!));
+  return <Map<String, dynamic>>[
+    for (final subId in sortedSubs.take(topSlowestCount))
+      <String, dynamic>{
+        'submission_id': int.tryParse(subId) ?? subId,
+        'total_ms': roundMs(submissionTotals[subId]!),
+        'buckets': <String, double>{
+          for (final entry in bySubmission[subId]!.entries)
+            entry.key: roundMs(entry.value),
+        },
+      },
+  ];
+}
+
+void _recordSubmissionSlice(
+  Map<String, Map<String, double>> bySubmission,
+  Map<String, double> submissionTotals,
+  String rawSub,
+  String bucket,
+  double durMs,
+) {
+  if (rawSub.isEmpty) return;
+  final subBuckets = bySubmission.putIfAbsent(rawSub, () => <String, double>{});
+  subBuckets[bucket] = (subBuckets[bucket] ?? 0.0) + durMs;
+  submissionTotals[rawSub] = (submissionTotals[rawSub] ?? 0.0) + durMs;
+}
+
 Map<String, dynamic> _summarizeGpuStages(
   List<Map<String, String>> gpuStageRows,
   int topSlowestCount,
@@ -200,30 +233,24 @@ Map<String, dynamic> _summarizeGpuStages(
 
   for (final row in gpuStageRows) {
     final name = (row['stage_name'] ?? '').trim();
-    if (name.isEmpty) continue;
     final durNs = double.tryParse(row['dur_ns'] ?? '') ?? 0.0;
-    if (durNs <= 0) continue;
+    if (name.isEmpty || durNs <= 0) continue;
     final durMs = durNs / 1e6;
     final tsNs = double.tryParse(row['ts_ns'] ?? '') ?? 0.0;
     final bucket = classifyGpuStageBucket(name);
     final rawSub = (row['submission_id'] ?? '').trim();
+    final renderTarget = row['render_target'] ?? '';
 
     byStage.putIfAbsent(name, () => <double>[]).add(durMs);
     byBucket[bucket]!.add(durMs);
-    if (rawSub.isNotEmpty) {
-      final subBuckets = bySubmission.putIfAbsent(rawSub, () => <String, double>{});
-      subBuckets[bucket] = (subBuckets[bucket] ?? 0.0) + durMs;
-      submissionTotals[rawSub] = (submissionTotals[rawSub] ?? 0.0) + durMs;
-    }
+    _recordSubmissionSlice(bySubmission, submissionTotals, rawSub, bucket, durMs);
     allStageSlices.add(<String, dynamic>{
       'name': name,
       'bucket': bucket,
       'ts_ms': roundMs(tsNs / 1e6),
       'dur_ms': roundMs(durMs),
-      if (rawSub.isNotEmpty)
-        'submission_id': int.tryParse(rawSub) ?? rawSub,
-      if ((row['render_target'] ?? '').isNotEmpty)
-        'render_target': row['render_target'],
+      if (rawSub.isNotEmpty) 'submission_id': int.tryParse(rawSub) ?? rawSub,
+      if (renderTarget.isNotEmpty) 'render_target': renderTarget,
     });
   }
 
@@ -254,20 +281,11 @@ Map<String, dynamic> _summarizeGpuStages(
   allStageSlices.sort(
     (a, b) => (b['dur_ms'] as num).compareTo(a['dur_ms'] as num),
   );
-
-  final sortedSubs = submissionTotals.keys.toList()
-    ..sort((a, b) => submissionTotals[b]!.compareTo(submissionTotals[a]!));
-  final slowestSubmissions = <Map<String, dynamic>>[
-    for (final subId in sortedSubs.take(topSlowestCount))
-      <String, dynamic>{
-        'submission_id': int.tryParse(subId) ?? subId,
-        'total_ms': roundMs(submissionTotals[subId]!),
-        'buckets': <String, double>{
-          for (final entry in bySubmission[subId]!.entries)
-            entry.key: roundMs(entry.value),
-        },
-      },
-  ];
+  final slowestSubmissions = _buildSlowestSubmissions(
+    bySubmission,
+    submissionTotals,
+    topSlowestCount,
+  );
 
   return <String, dynamic>{
     'total_stage_count': totalStageCount,
