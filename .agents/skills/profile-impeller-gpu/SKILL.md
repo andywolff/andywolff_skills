@@ -74,6 +74,7 @@ Useful Apple `xctrace` options:
 
 * `--attach <pid-or-name>` (or `--process <name>`): Attach to a running process.
 * `--launch <app-path> [-- <args...>]`: Launch an app/binary under Instruments.
+* `--workdir <dir>`: Set the working directory for `xcrun xctrace record --launch` (useful for binaries linking relative `./libEGL.dylib` or `./libGLESv2.dylib` in `engine/src/out/<config>`); relative `--launch` paths are resolved against the caller's working directory first.
 * `--device <udid-or-name>`: Target a specific connected iOS device or simulator.
 * `--template <name>`: Override the default `"Metal System Trace"` template.
 

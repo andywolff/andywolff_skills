@@ -44,7 +44,7 @@ Commands:
   capture --output <file.pftrace|dir.trace> [--platform android|linux|macos|ios]
           [--serial <adb-serial>] [--device <udid-or-name>] [--package <pkg>]
           [--process <name>] [--attach <pid-or-name>] [--launch <app>]
-          [--template <name>] [--duration <sec>] [--buffer-kb <kb>]
+          [--workdir <dir>] [--template <name>] [--duration <sec>] [--buffer-kb <kb>]
           [--perfetto-bin <path>] [--gpu-counters | --no-gpu-counters]
           [--ftrace] [--atrace-categories <a,b,c>] [--config-out <file.pbtx>]
           [--json-out <file>] [-- <launch-args...>]
@@ -665,6 +665,10 @@ Future<int> _handleCaptureApple({
     throw _UsageException('Cannot combine --attach and --launch.');
   }
   final device = parsed.options['device'];
+  final workdir = parsed.options['workdir'];
+  if (workdir != null && workdir.trim().isNotEmpty && !Directory(workdir.trim()).existsSync()) {
+    throw _UsageException('--workdir directory does not exist: $workdir');
+  }
   final byteSize = await apple_xctrace.captureXctrace(
     outputPath: outputPath,
     durationSeconds: duration,
@@ -672,6 +676,7 @@ Future<int> _handleCaptureApple({
     device: device,
     attachTarget: attachTarget,
     launchTarget: launchTarget,
+    workingDirectory: workdir,
     launchArgs: parsed.positionals,
   );
 
@@ -686,6 +691,8 @@ Future<int> _handleCaptureApple({
     if (device != null && device.isNotEmpty) 'device': device,
     if (attachTarget != null && attachTarget.isNotEmpty) 'attach': attachTarget,
     if (launchTarget != null && launchTarget.isNotEmpty) 'launch': launchTarget,
+    if (workdir != null && workdir.trim().isNotEmpty)
+      'workdir': Directory(workdir.trim()).absolute.path,
   };
   _emitJson(result, parsed.options['json-out']);
   return 0;
@@ -703,6 +710,7 @@ Future<int> _handleCapture(List<String> args) async {
       'process',
       'attach',
       'launch',
+      'workdir',
       'template',
       'duration',
       'buffer-kb',
