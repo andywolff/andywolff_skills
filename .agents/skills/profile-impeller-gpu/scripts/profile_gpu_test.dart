@@ -733,6 +733,51 @@ Future<void> _testHtmlReports() async {
   }
 }
 
+Future<void> _testWorkdirResolutionAndValidation() async {
+  final tmpDir = Directory.systemTemp.createTempSync('profile_gpu_workdir_');
+  try {
+    final exe = File('${tmpDir.path}/bin_under_test')..writeAsStringSync('');
+    final prevCwd = Directory.current;
+    try {
+      Directory.current = tmpDir;
+      _expect(
+        resolveLaunchTargetForWorkdir('bin_under_test') == exe.absolute.path,
+        'relative existing launch target should resolve to absolute path',
+      );
+      _expect(
+        resolveLaunchTargetForWorkdir('nonexistent_on_path') ==
+            'nonexistent_on_path',
+        'bare PATH command should stay unchanged',
+      );
+    } finally {
+      Directory.current = prevCwd;
+    }
+
+    final scriptDir = File(Platform.script.toFilePath()).parent.path;
+    final cliScript = '$scriptDir${Platform.pathSeparator}profile_gpu.dart';
+    final missingWorkdir = await Process.run(
+      Platform.resolvedExecutable,
+      <String>[
+        cliScript,
+        'capture',
+        '--platform',
+        'macos',
+        '--output',
+        '${tmpDir.path}/out.trace',
+        '--workdir',
+        '${tmpDir.path}/does_not_exist',
+      ],
+    );
+    _expect(
+      missingWorkdir.exitCode != 0 &&
+          (missingWorkdir.stderr as String).contains('--workdir directory does not exist'),
+      'missing --workdir should fail fast (exit=${missingWorkdir.exitCode}, stderr=${missingWorkdir.stderr})',
+    );
+  } finally {
+    tmpDir.deleteSync(recursive: true);
+  }
+}
+
 Future<void> main() async {
   _testPbtxGeneration();
   _testCsvParsing();
@@ -741,5 +786,6 @@ Future<void> main() async {
   _testXctraceXmlParsingAndSummary();
   await _testCliDiff();
   await _testHtmlReports();
+  await _testWorkdirResolutionAndValidation();
   stdout.writeln('All profile_gpu_test checks passed.');
 }

@@ -258,6 +258,18 @@ int _directorySizeBytes(Directory dir) {
   return total;
 }
 
+/// Resolves [launchTarget] against the caller's working directory before
+/// switching `workingDirectory` for `xcrun xctrace record --launch`.
+String resolveLaunchTargetForWorkdir(String launchTarget) {
+  final trimmed = launchTarget.trim();
+  if (trimmed.isEmpty) return trimmed;
+  final asFile = File(trimmed);
+  if (asFile.existsSync()) return asFile.absolute.path;
+  final asDir = Directory(trimmed);
+  if (asDir.existsSync()) return asDir.absolute.path;
+  return trimmed;
+}
+
 /// Records a `.trace` bundle via `xcrun xctrace record`.
 Future<int> captureXctrace({
   required String outputPath,
@@ -266,11 +278,30 @@ Future<int> captureXctrace({
   String? device,
   String? attachTarget,
   String? launchTarget,
+  String? workingDirectory,
   List<String> launchArgs = const <String>[],
 }) async {
   if (!Platform.isMacOS) {
     throw StateError('`xcrun xctrace` capture is only supported on macOS.');
   }
+
+  String? resolvedWorkdir;
+  if (workingDirectory != null && workingDirectory.trim().isNotEmpty) {
+    final dir = Directory(workingDirectory.trim());
+    if (!dir.existsSync()) {
+      throw ArgumentError.value(
+        workingDirectory,
+        'workingDirectory',
+        'directory does not exist',
+      );
+    }
+    resolvedWorkdir = dir.absolute.path;
+  }
+
+  final resolvedLaunch =
+      resolvedWorkdir != null && launchTarget != null && launchTarget.isNotEmpty
+      ? resolveLaunchTargetForWorkdir(launchTarget)
+      : launchTarget;
 
   final outDir = Directory(outputPath);
   outDir.parent.createSync(recursive: true);
@@ -288,11 +319,15 @@ Future<int> captureXctrace({
     template: template,
     device: device,
     attachTarget: attachTarget,
-    launchTarget: launchTarget,
+    launchTarget: resolvedLaunch,
     launchArgs: launchArgs,
   );
 
-  final res = await Process.run('xcrun', args);
+  final res = await Process.run(
+    'xcrun',
+    args,
+    workingDirectory: resolvedWorkdir,
+  );
   if (res.exitCode != 0) {
     throw StateError(
       'xcrun xctrace record failed (exit ${res.exitCode}): '
