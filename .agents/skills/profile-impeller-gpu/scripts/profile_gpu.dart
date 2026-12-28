@@ -109,17 +109,93 @@ _ParsedArgs _parseArgs(
   return parsed;
 }
 
+/// Selects the best executable match from Windows `where` output, skipping
+/// extensionless POSIX scripts and preferring `.exe` over `.cmd`/`.bat`/`.com`.
+String? selectWindowsWhereCandidate(String stdoutText) {
+  final lines = stdoutText
+      .split('\n')
+      .map((l) => l.trim())
+      .where((l) => l.isNotEmpty)
+      .toList();
+  for (final ext in const <String>['.exe', '.com', '.cmd', '.bat']) {
+    for (final line in lines) {
+      if (line.toLowerCase().endsWith(ext)) return line;
+    }
+  }
+  return null;
+}
+
 Future<String?> _which(String binary) async {
   final res = await Process.run(
     Platform.isWindows ? 'where' : 'which',
     <String>[binary],
   );
   if (res.exitCode != 0) return null;
-  final first = (res.stdout as String)
+  final out = res.stdout as String;
+  if (Platform.isWindows) {
+    return selectWindowsWhereCandidate(out);
+  }
+  final first = out
       .split('\n')
       .map((l) => l.trim())
       .firstWhere((l) => l.isNotEmpty, orElse: () => '');
   return first.isEmpty ? null : first;
+}
+
+String resolveUserHome({Map<String, String>? env}) {
+  final source = env ?? Platform.environment;
+  for (final key in const <String>['HOME', 'USERPROFILE']) {
+    final val = source[key];
+    if (val != null && val.isNotEmpty) return val;
+  }
+  return '';
+}
+
+List<String> defaultTraceProcessorCandidates(
+  String home, {
+  required bool isWindows,
+}) {
+  if (home.isEmpty) return const <String>[];
+  final sep = isWindows ? r'\' : '/';
+  final ext = isWindows ? '.exe' : '';
+  return <String>[
+    '$home$sep.local${sep}share${sep}perfetto${sep}trace_processor_shell$ext',
+    '$home$sep.local${sep}share${sep}perfetto${sep}trace_processor$ext',
+    '$home$sep.local${sep}bin${sep}trace_processor_shell$ext',
+    '$home$sep.local${sep}bin${sep}trace_processor$ext',
+    '$home${sep}bin${sep}trace_processor_shell$ext',
+    '$home${sep}bin${sep}trace_processor$ext',
+  ];
+}
+
+/// Scans Perfetto's prebuilt cache (`~/.local/share/perfetto/prebuilts/`) for a
+/// cached native `trace_processor_shell*.exe` binary on Windows (newest first).
+String? findCachedPrebuiltTraceProcessor(
+  String home, {
+  required bool isWindows,
+}) {
+  if (home.isEmpty || !isWindows) return null;
+  final prebuiltsDir = Directory(
+    '$home${Platform.pathSeparator}.local${Platform.pathSeparator}'
+    'share${Platform.pathSeparator}perfetto${Platform.pathSeparator}prebuilts',
+  );
+  if (!prebuiltsDir.existsSync()) return null;
+  final matches = <File>[];
+  for (final entity in prebuiltsDir.listSync(followLinks: false)) {
+    if (entity is! File) continue;
+    final name = entity.uri.pathSegments
+        .where((s) => s.isNotEmpty)
+        .lastOrNull
+        ?.toLowerCase();
+    if (name != null &&
+        name.startsWith('trace_processor_shell') &&
+        name.endsWith('.exe')) {
+      matches.add(entity);
+    }
+  }
+  if (matches.isEmpty) return null;
+  matches.sort((a, b) => b.statSync().modified.compareTo(a.statSync().modified));
+  return matches.first.path;
 }
 
 Future<String?> resolveTraceProcessorPath(String? explicitPath) async {
@@ -136,21 +212,14 @@ Future<String?> resolveTraceProcessorPath(String? explicitPath) async {
     if (found != null) return found;
   }
 
-  final home = Platform.environment['HOME'] ?? '';
-  if (home.isNotEmpty) {
-    final candidates = <String>[
-      '$home/.local/share/perfetto/trace_processor_shell',
-      '$home/.local/share/perfetto/trace_processor',
-      '$home/.local/bin/trace_processor_shell',
-      '$home/.local/bin/trace_processor',
-      '$home/bin/trace_processor_shell',
-      '$home/bin/trace_processor',
-    ];
-    for (final candidate in candidates) {
-      if (File(candidate).existsSync()) return candidate;
-    }
+  final home = resolveUserHome();
+  for (final candidate in defaultTraceProcessorCandidates(
+    home,
+    isWindows: Platform.isWindows,
+  )) {
+    if (File(candidate).existsSync()) return candidate;
   }
-  return null;
+  return findCachedPrebuiltTraceProcessor(home, isWindows: Platform.isWindows);
 }
 
 Future<List<Map<String, String>>> _runSqlQuery(
@@ -165,6 +234,8 @@ Future<List<Map<String, String>>> _runSqlQuery(
     final res = await Process.run(
       traceProcessorPath,
       <String>['-q', sqlFile.path, tracePath],
+      stdoutEncoding: utf8,
+      stderrEncoding: utf8,
     );
     if (res.exitCode != 0) {
       throw StateError(
@@ -174,7 +245,9 @@ Future<List<Map<String, String>>> _runSqlQuery(
     }
     return parseCsvRows(res.stdout as String);
   } finally {
-    tmpDir.deleteSync(recursive: true);
+    try {
+      tmpDir.deleteSync(recursive: true);
+    } catch (_) {}
   }
 }
 
@@ -424,11 +497,10 @@ Future<Map<String, dynamic>> _loadOrSummarize({
   }
   final tp = await resolveTraceProcessorPath(explicitTraceProcessor);
   if (tp == null) {
-    throw StateError(
-      'trace_processor_shell not found. Install it via '
-      '`curl -LO https://get.perfetto.dev/trace_processor && chmod +x trace_processor` '
-      'or pass --trace-processor <path>.',
-    );
+    final installHint = Platform.isWindows
+        ? 'Install `trace_processor_shell.exe` (or run `python trace_processor --version` once after downloading https://get.perfetto.dev/trace_processor to populate `%USERPROFILE%\\.local\\share\\perfetto\\prebuilts\\`) or set TRACE_PROCESSOR_SHELL / pass --trace-processor <path>.'
+        : 'Install it via `curl -LO https://get.perfetto.dev/trace_processor && chmod +x trace_processor` or pass --trace-processor <path>.';
+    throw StateError('trace_processor_shell not found. $installHint');
   }
   return _summarizeTrace(
     tracePath: inputPath,
@@ -527,6 +599,18 @@ Future<int> _handleCheck(List<String> args) async {
   final tpPath = await resolveTraceProcessorPath(parsed.options['trace-processor']);
 
   if (platform == _TargetPlatform.linux) {
+    if (!Platform.isLinux) {
+      final result = <String, dynamic>{
+        'ok': false,
+        'platform': 'linux',
+        'host_os': Platform.operatingSystem,
+        'issues': <String>[
+          '--platform linux capture requires a Linux host (current OS: ${Platform.operatingSystem}).',
+        ],
+      };
+      _emitJson(result, parsed.options['json-out']);
+      return 1;
+    }
     final perfettoBin = await linux_perfetto.resolveLinuxPerfettoPath(
       parsed.options['perfetto-bin'],
     );
@@ -751,6 +835,11 @@ Future<int> _handleCapture(List<String> args) async {
   final targetName = parsed.options['package'] ?? parsed.options['process'];
 
   if (platform == _TargetPlatform.linux) {
+    if (!Platform.isLinux) {
+      throw StateError(
+        '--platform linux capture requires a Linux host (current OS: ${Platform.operatingSystem}).',
+      );
+    }
     final perfettoBin = await linux_perfetto.resolveLinuxPerfettoPath(
       parsed.options['perfetto-bin'],
     );

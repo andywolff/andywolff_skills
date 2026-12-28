@@ -151,7 +151,9 @@ String _relativeOrFileUri(String targetAbs, String? htmlOutPath) {
   var common = 0;
   while (common < fromSegs.length &&
       common < toSegs.length &&
-      fromSegs[common] == toSegs[common]) {
+      (Platform.isWindows
+          ? fromSegs[common].toLowerCase() == toSegs[common].toLowerCase()
+          : fromSegs[common] == toSegs[common])) {
     common++;
   }
   final relSegs = <String>[

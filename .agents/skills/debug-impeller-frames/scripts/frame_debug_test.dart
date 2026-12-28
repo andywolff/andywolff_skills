@@ -5,6 +5,7 @@
 import 'dart:convert';
 import 'dart:io';
 
+import 'adapters/host_env.dart' as host_env;
 import 'adapters/metal_gpudebug.dart' as metal;
 import 'frame_diff.dart';
 import 'html_report.dart' as html_report;
@@ -33,6 +34,7 @@ Future<Map<String, dynamic>> _runDiff(
 }
 
 Future<void> main() async {
+  await _testWindowsPortabilityHelpers();
   final scriptDir = File.fromUri(Platform.script).parent.path;
   final frameDebugScript = '$scriptDir${Platform.pathSeparator}frame_debug.dart';
   final tmpDir = Directory.systemTemp.createTempSync('frame_debug_test_');
@@ -895,4 +897,131 @@ Future<void> _testHtmlReports(String frameDebugScript, Directory tmpDir) async {
     [frameDebugScript, 'report', phJsonPath, '--image', '${htmlDir.path}/nope.png', '--html-out', '${htmlDir.path}/nope.html'],
   );
   _expect(missingImgProc.exitCode != 0, 'CLI report must fail fast on nonexistent --image');
+}
+
+Future<void> _testWindowsPortabilityHelpers() async {
+  _expect(
+    host_env.resolveUserHome(
+          env: const {'HOME': '', 'USERPROFILE': r'C:\Users\dev'},
+        ) ==
+        r'C:\Users\dev',
+    'resolveUserHome falls back to USERPROFILE when HOME is empty',
+  );
+  _expect(
+    host_env.resolveUserHome(
+          env: const {'HOME': '/home/dev', 'USERPROFILE': r'C:\Users\dev'},
+        ) ==
+        '/home/dev',
+    'resolveUserHome prefers non-empty HOME',
+  );
+  _expect(
+    host_env.prependPathEntry(
+          r'C:\existing',
+          r'C:\rd',
+          isWindows: true,
+        ) ==
+        r'C:\rd;C:\existing',
+    'prependPathEntry uses semicolon on Windows',
+  );
+  _expect(
+    host_env.prependPathEntry('/existing', '/rd', isWindows: false) ==
+        '/rd:/existing',
+    'prependPathEntry uses colon on POSIX',
+  );
+
+  // resolvePythonCommand returns full resolved paths, wraps .bat shims, and skips failed probes.
+  final winDirect = host_env.resolvePythonCommand(
+    isWindows: true,
+    whichLookup: (bin) => bin == 'python' ? r'C:\Python311\python.exe' : null,
+  );
+  _expect(
+    winDirect.exe == r'C:\Python311\python.exe' && winDirect.prefixArgs.isEmpty,
+    'Windows launches full resolved python.exe path (got ${winDirect.exe})',
+  );
+  final winBat = host_env.resolvePythonCommand(
+    isWindows: true,
+    whichLookup: (bin) => bin == 'python' ? r'C:\pyenv\shims\python.bat' : null,
+  );
+  _expect(
+    winBat.exe == 'cmd.exe' &&
+        winBat.prefixArgs.length == 3 &&
+        winBat.prefixArgs[0] == '/d' &&
+        winBat.prefixArgs[1] == '/c' &&
+        winBat.prefixArgs[2] == r'C:\pyenv\shims\python.bat',
+    'Windows wraps .bat Python shims via cmd.exe /d /c (got $winBat)',
+  );
+  final winSkipStub = host_env.resolvePythonCommand(
+    isWindows: true,
+    whichLookup: (bin) => switch (bin) {
+      'python' => r'C:\WindowsApps\python.exe',
+      'py' => r'C:\Windows\py.exe',
+      _ => null,
+    },
+    probeVersion: (exe, _) => !exe.contains('WindowsApps'),
+  );
+  _expect(
+    winSkipStub.exe == r'C:\Windows\py.exe' &&
+        winSkipStub.prefixArgs.length == 1 &&
+        winSkipStub.prefixArgs[0] == '-3',
+    'Windows skips failing Store stub and falls back to resolved py.exe -3 (got $winSkipStub)',
+  );
+  final posixPy = host_env.resolvePythonCommand(isWindows: false);
+  _expect(
+    posixPy.exe == 'python3' && posixPy.prefixArgs.isEmpty,
+    'POSIX uses python3',
+  );
+
+  // buildRenderDocBridgeEnv sets PYTHONUTF8=1 and both VK_ICD_FILENAMES + VK_DRIVER_FILES.
+  final bridgeEnv = host_env.buildRenderDocBridgeEnv(
+    baseEnv: const {'HOME': '/tmp/none'},
+    icdPath: '/tmp/vk_swiftshader_icd.json',
+    isWindows: false,
+  );
+  _expect(
+    bridgeEnv['PYTHONUTF8'] == '1' &&
+        bridgeEnv['VK_ICD_FILENAMES'] == '/tmp/vk_swiftshader_icd.json' &&
+        bridgeEnv['VK_DRIVER_FILES'] == '/tmp/vk_swiftshader_icd.json',
+    'buildRenderDocBridgeEnv sets PYTHONUTF8 and both Vulkan ICD env vars',
+  );
+
+  // Verify renderdoc_bridge.py Windows pymodules/ parent layout and DLL deduplication.
+  final scriptDir = File.fromUri(Platform.script).parent.path;
+  final adaptersDir = '$scriptDir${Platform.pathSeparator}adapters';
+  final pyTmp = Directory.systemTemp.createTempSync('rd_win_layout_');
+  try {
+    final pyModules = Directory('${pyTmp.path}/x64/Release/pymodules')
+      ..createSync(recursive: true);
+    File('${pyTmp.path}/x64/Release/renderdoc.dll').writeAsStringSync('stub');
+    final pyRes = await Process.run('python3', <String>[
+      '-B',
+      '-c',
+      '''
+import os, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import renderdoc_bridge as rb
+rb._is_windows = lambda: True
+added = []
+rb.os.add_dll_directory = lambda p: (added.append(p), p)[1]
+os.environ["RENDERDOC_PYTHON_DIR"] = sys.argv[2]
+os.environ["PYTHONPATH"] = sys.argv[2]
+rb._register_windows_dll_dirs()
+rb._register_windows_dll_dirs()
+assert len(added) == 1, f"expected 1 deduplicated DLL dir, got {added}"
+assert Path(added[0]).name == "Release", f"expected parent Release dir, got {added}"
+class FakeRd:
+  __file__ = str(Path(sys.argv[2]) / "renderdoc.pyd")
+found = rb._find_librenderdoc(FakeRd())
+assert found is not None and found.name == "renderdoc.dll", f"expected renderdoc.dll, got {found}"
+''',
+      adaptersDir,
+      pyModules.path,
+    ]);
+    _expect(
+      pyRes.exitCode == 0,
+      'renderdoc_bridge.py Windows pymodules layout test failed: ${pyRes.stderr}',
+    );
+  } finally {
+    pyTmp.deleteSync(recursive: true);
+  }
 }

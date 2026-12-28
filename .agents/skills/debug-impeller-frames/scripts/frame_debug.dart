@@ -10,6 +10,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'adapters/android_adb.dart' as android_adb;
+import 'adapters/host_env.dart' as host_env;
 import 'adapters/metal_gpudebug.dart' as metal_gpudebug;
 import 'frame_diff.dart';
 import 'html_report.dart' as html_report;
@@ -161,18 +162,6 @@ File _bridgeScript() {
   return File('${scriptsDir.path}${Platform.pathSeparator}adapters${Platform.pathSeparator}renderdoc_bridge.py');
 }
 
-String? _which(String binary) {
-  final pathEnv = Platform.environment['PATH'] ?? '';
-  for (final dir in pathEnv.split(Platform.isWindows ? ';' : ':')) {
-    if (dir.isEmpty) continue;
-    final candidate = File('$dir${Platform.pathSeparator}$binary');
-    if (candidate.existsSync()) {
-      return candidate.path;
-    }
-  }
-  return null;
-}
-
 Future<Map<String, dynamic>> _invokeRenderDocBridge(
   List<String> bridgeArgs, {
   String? icdPath,
@@ -186,37 +175,30 @@ Future<Map<String, dynamic>> _invokeRenderDocBridge(
   final resultFile = File('${tmpDir.path}${Platform.pathSeparator}result.json');
 
   try {
-    final env = Map<String, String>.from(Platform.environment);
-    final rdDir = env['RENDERDOC_PYTHON_DIR'] ??
-        '${env['HOME'] ?? ''}${Platform.pathSeparator}.renderdoc_python';
-    if (Directory(rdDir).existsSync()) {
-      final existingPyPath = env['PYTHONPATH'] ?? '';
-      env['PYTHONPATH'] =
-          existingPyPath.isEmpty ? rdDir : '$rdDir:$existingPyPath';
-    }
-    if (icdPath != null && icdPath.isNotEmpty) {
-      env['VK_ICD_FILENAMES'] = File(icdPath).absolute.path;
-    }
+    final env = host_env.buildRenderDocBridgeEnv(icdPath: icdPath);
 
     final needsXvfb = Platform.isLinux &&
         (env['DISPLAY'] == null || env['DISPLAY']!.isEmpty) &&
-        _which('xvfb-run') != null;
+        host_env.whichExecutable('xvfb-run') != null;
 
+    final py = host_env.resolvePythonCommand(isWindows: Platform.isWindows);
     final String exe;
     final List<String> procArgs;
     if (needsXvfb) {
       exe = 'xvfb-run';
       procArgs = [
         '-a',
-        'python3',
+        py.exe,
+        ...py.prefixArgs,
         bridge.path,
         '--result-file',
         resultFile.path,
         ...bridgeArgs,
       ];
     } else {
-      exe = 'python3';
+      exe = py.exe;
       procArgs = [
+        ...py.prefixArgs,
         bridge.path,
         '--result-file',
         resultFile.path,

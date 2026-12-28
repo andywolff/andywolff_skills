@@ -36,7 +36,7 @@ dart {skill_dir}/scripts/profile_gpu.dart check --platform macos
 dart {skill_dir}/scripts/profile_gpu.dart check --platform ios
 ```
 
-`profile_gpu.dart` searches `TRACE_PROCESSOR_SHELL` / `PERFETTO_BIN`, `PATH`, `~/.local/share/perfetto/`, `~/.local/bin/`, and `~/bin/` for `trace_processor_shell` / `trace_processor` and `tracebox` / `perfetto`. If missing on Linux or macOS, download the standalone Perfetto binaries:
+`profile_gpu.dart` searches `TRACE_PROCESSOR_SHELL` / `PERFETTO_BIN`, `PATH`, `~/.local/share/perfetto/`, `~/.local/bin/`, and `~/bin/` (plus `%USERPROFILE%\.local\share\perfetto\prebuilts\` on Windows for offline `summarize`/`diff`) for `trace_processor_shell` / `trace_processor` and `tracebox` / `perfetto`. If missing on Linux or macOS, download the standalone Perfetto binaries:
 
 ```bash
 mkdir -p ~/.local/share/perfetto

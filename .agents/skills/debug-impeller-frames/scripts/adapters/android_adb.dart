@@ -4,6 +4,8 @@
 import 'dart:async';
 import 'dart:io';
 
+import 'host_env.dart' as host_env;
+
 class AndroidRemoteReplayHandle {
   AndroidRemoteReplayHandle({
     required this.remoteUrl,
@@ -107,9 +109,8 @@ Future<bool> isPackageInstalled(String serial, String packageName) async {
 }
 
 String? findDefaultRenderDocApk(String rdPackage) {
-  final env = Platform.environment;
-  final rdDir = env['RENDERDOC_PYTHON_DIR'] ??
-      '${env['HOME'] ?? ''}${Platform.pathSeparator}.renderdoc_python';
+  final rdDir = host_env.resolveRenderDocPythonDir();
+  if (rdDir.isEmpty) return null;
   final candidate = File(
     '$rdDir${Platform.pathSeparator}plugins${Platform.pathSeparator}'
     'android${Platform.pathSeparator}$rdPackage.apk',

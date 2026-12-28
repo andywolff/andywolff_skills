@@ -1900,7 +1900,10 @@ Future<Map<String, dynamic>> dumpMetalWithClient(
 
       // Include navigation in the same invocation so cwd never drifts.
       var saved = false;
-      final fetchCmd = 'fetch $colName --out ${validateSafeNodePath(safeTempPath)}';
+      final outArg = Platform.isMacOS
+          ? validateSafeNodePath(safeTempPath)
+          : safeTempPath;
+      final fetchCmd = 'fetch $colName --out $outArg';
       try {
         final fetchBatch = await client.runCommands(
           [

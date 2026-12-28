@@ -10,21 +10,12 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'adapters/android_adb.dart' as android_adb;
+import 'adapters/host_env.dart' as host_env;
 import 'frame_diff.dart';
 
 const _protocolVersion = '2024-11-05';
 const _serverName = 'debug-impeller-frames';
 const _serverVersion = '0.1.0';
-
-String? _which(String binary) {
-  final pathEnv = Platform.environment['PATH'] ?? '';
-  for (final dir in pathEnv.split(Platform.isWindows ? ';' : ':')) {
-    if (dir.isEmpty) continue;
-    final candidate = File('$dir${Platform.pathSeparator}$binary');
-    if (candidate.existsSync()) return candidate.path;
-  }
-  return null;
-}
 
 File _bridgeScript() {
   final scriptFile = File.fromUri(Platform.script).resolveSymbolicLinksSync();
@@ -59,37 +50,30 @@ class _BridgeDaemon {
       throw StateError('RenderDoc bridge script not found at ${bridge.path}');
     }
 
-    final env = Map<String, String>.from(Platform.environment);
-    final rdDir = env['RENDERDOC_PYTHON_DIR'] ??
-        '${env['HOME'] ?? ''}${Platform.pathSeparator}.renderdoc_python';
-    if (Directory(rdDir).existsSync()) {
-      final existingPyPath = env['PYTHONPATH'] ?? '';
-      env['PYTHONPATH'] =
-          existingPyPath.isEmpty ? rdDir : '$rdDir:$existingPyPath';
-    }
+    final env = host_env.buildRenderDocBridgeEnv(icdPath: icdPath);
     if (icdPath != null && icdPath.isNotEmpty) {
-      env['VK_ICD_FILENAMES'] = File(icdPath).absolute.path;
       _icdPath = icdPath;
     }
 
     final needsXvfb = Platform.isLinux &&
         (env['DISPLAY'] == null || env['DISPLAY']!.isEmpty) &&
-        _which('xvfb-run') != null;
+        host_env.whichExecutable('xvfb-run') != null;
 
+    final py = host_env.resolvePythonCommand(isWindows: Platform.isWindows);
     final String exe;
     final List<String> args;
     if (needsXvfb) {
       exe = 'xvfb-run';
-      args = ['-a', 'python3', '-u', bridge.path, '--daemon'];
+      args = ['-a', py.exe, ...py.prefixArgs, '-u', bridge.path, '--daemon'];
     } else {
-      exe = 'python3';
-      args = ['-u', bridge.path, '--daemon'];
+      exe = py.exe;
+      args = [...py.prefixArgs, '-u', bridge.path, '--daemon'];
     }
 
     final proc = await Process.start(exe, args, environment: env);
     _proc = proc;
 
-    proc.stderr.transform(utf8.decoder).listen((chunk) {
+    proc.stderr.transform(const Utf8Decoder(allowMalformed: true)).listen((chunk) {
       stderr.write('[renderdoc-daemon] $chunk');
     });
 
