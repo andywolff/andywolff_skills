@@ -17,7 +17,7 @@ description: >-
 
 Bridge Flutter Impeller's GPU debug labels with a backend-agnostic Dart CLI (`scripts/frame_debug.dart`) so an agent can capture frames headlessly, inspect render passes, trace pixel history, export intermediate attachments to PNG, and diff frames across PRs or animation sequences.
 
-In the commands below, `{skill_dir}` refers to the directory containing this `SKILL.md`. On headless Linux, `frame_debug.dart` automatically wraps RenderDoc bridge calls in `xvfb-run -a` when `DISPLAY` is unset and prepends `${RENDERDOC_PYTHON_DIR:-$HOME/.renderdoc_python}` to `PYTHONPATH`.
+In the commands below, `{skill_dir}` refers to the directory containing this `SKILL.md`. On headless Linux, `frame_debug.dart` automatically wraps RenderDoc bridge calls in `xvfb-run -a` when `DISPLAY` is unset and prepends `${RENDERDOC_PYTHON_DIR:-$HOME/.renderdoc_python}` to `PYTHONPATH` (or `%RENDERDOC_PYTHON_DIR%` / `%USERPROFILE%\.renderdoc_python` on Windows, where it also registers `renderdoc.dll` directories and locates `python` / `py -3`).
 
 ## 1. Prerequisites and Environment Check
 

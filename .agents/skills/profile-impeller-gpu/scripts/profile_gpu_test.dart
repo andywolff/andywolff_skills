@@ -8,6 +8,7 @@ import 'dart:io';
 import 'apple_xctrace.dart';
 import 'html_report.dart';
 import 'perfetto_config.dart';
+import 'profile_gpu.dart' as profile_gpu;
 import 'trace_summary.dart';
 
 void _expect(bool condition, String message) {
@@ -778,7 +779,80 @@ Future<void> _testWorkdirResolutionAndValidation() async {
   }
 }
 
+void _testWindowsPortabilityHelpers() {
+  _expect(
+    profile_gpu.resolveUserHome(
+          env: const {'HOME': '', 'USERPROFILE': r'C:\Users\dev'},
+        ) ==
+        r'C:\Users\dev',
+    'resolveUserHome falls back to USERPROFILE when HOME is empty',
+  );
+  final winCandidates = profile_gpu.defaultTraceProcessorCandidates(
+    r'C:\Users\dev',
+    isWindows: true,
+  );
+  _expect(
+    winCandidates.isNotEmpty &&
+        winCandidates.every(
+          (p) => p.endsWith('.exe') && !p.contains('/'),
+        ),
+    'Windows trace_processor candidates use backslash and .exe (got $winCandidates)',
+  );
+  final posixCandidates = profile_gpu.defaultTraceProcessorCandidates(
+    '/home/dev',
+    isWindows: false,
+  );
+  _expect(
+    posixCandidates.isNotEmpty &&
+        posixCandidates.every((p) => !p.endsWith('.exe') && p.startsWith('/home/dev/')),
+    'POSIX trace_processor candidates omit .exe',
+  );
+
+  // selectWindowsWhereCandidate skips extensionless Python scripts and prefers .exe.
+  _expect(
+    profile_gpu.selectWindowsWhereCandidate(
+          'C:\\Users\\dev\\trace_processor\r\nC:\\tools\\trace_processor.bat\r\nC:\\tools\\trace_processor_shell.exe\r\n',
+        ) ==
+        r'C:\tools\trace_processor_shell.exe',
+    'selectWindowsWhereCandidate prefers .exe over .bat and skips extensionless scripts',
+  );
+  _expect(
+    profile_gpu.selectWindowsWhereCandidate('C:\\Users\\dev\\trace_processor\r\n') ==
+        null,
+    'selectWindowsWhereCandidate returns null for extensionless-only where output',
+  );
+
+  // findCachedPrebuiltTraceProcessor finds Perfetto's prebuilts/ cached .exe.
+  final fakeHome = Directory.systemTemp.createTempSync('perfetto_prebuilts_');
+  try {
+    final prebuilts = Directory(
+      '${fakeHome.path}${Platform.pathSeparator}.local${Platform.pathSeparator}'
+      'share${Platform.pathSeparator}perfetto${Platform.pathSeparator}prebuilts',
+    )..createSync(recursive: true);
+    final cachedExe = File(
+      '${prebuilts.path}${Platform.pathSeparator}trace_processor_shell-0123456789abcdef.exe',
+    )..writeAsStringSync('stub');
+    final found = profile_gpu.findCachedPrebuiltTraceProcessor(
+      fakeHome.path,
+      isWindows: true,
+    );
+    _expect(
+      found == cachedExe.path,
+      'findCachedPrebuiltTraceProcessor locates cached trace_processor_shell-*.exe (got $found)',
+    );
+  } finally {
+    fakeHome.deleteSync(recursive: true);
+  }
+
+  _expect(
+    isXctraceBundlePath(r'C:\tmp\capture.trace\') &&
+        isXctraceBundlePath('/tmp/capture.trace/'),
+    'isXctraceBundlePath trims both / and \\ trailing separators',
+  );
+}
+
 Future<void> main() async {
+  _testWindowsPortabilityHelpers();
   _testPbtxGeneration();
   _testCsvParsing();
   _testSummaryAndBucketing();

@@ -16,10 +16,11 @@ final RegExp _deviceWithoutOsRe = RegExp(r'^(.+?)\s+\(([^()]+)\)$');
 
 /// Returns true if [inputPath] looks like an Apple `.trace` bundle directory.
 bool isXctraceBundlePath(String inputPath) {
-  final trimmed = inputPath.trimRight();
-  final normalized = trimmed.endsWith(Platform.pathSeparator)
-      ? trimmed.substring(0, trimmed.length - 1)
-      : trimmed;
+  var normalized = inputPath.trimRight();
+  while (normalized.length > 1 &&
+      (normalized.endsWith('/') || normalized.endsWith('\\'))) {
+    normalized = normalized.substring(0, normalized.length - 1);
+  }
   if (normalized.toLowerCase().endsWith('.trace')) return true;
   if (!Directory(normalized).existsSync()) return false;
   return File('$normalized${Platform.pathSeparator}form.template').existsSync() ||

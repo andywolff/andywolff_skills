@@ -18,35 +18,100 @@ import time
 from typing import Any
 
 
+_WINDOWS_DLL_HANDLES: list[Any] = []
+_REGISTERED_WINDOWS_DLL_DIRS: set[Path] = set()
+
+
+def _is_windows() -> bool:
+  return os.name == "nt"
+
+
+def _renderdoc_lib_filename() -> str:
+  return "renderdoc.dll" if _is_windows() else "librenderdoc.so"
+
+
+def _candidate_renderdoc_dirs(raw_dirs: list[str]) -> list[Path]:
+  """Resolves candidate directories, including parent dir for Windows pymodules/."""
+  out: list[Path] = []
+  seen: set[Path] = set()
+  for raw_dir in raw_dirs:
+    cleaned = raw_dir.strip()
+    if len(cleaned) >= 2 and cleaned[0] == '"' and cleaned[-1] == '"':
+      cleaned = cleaned[1:-1]
+    if not cleaned:
+      continue
+    try:
+      resolved = Path(cleaned).expanduser().resolve()
+      if not resolved.is_dir():
+        continue
+    except OSError:
+      continue
+    for d in (resolved, resolved.parent):
+      if d not in seen:
+        seen.add(d)
+        out.append(d)
+  return out
+
+
+def _register_windows_dll_dirs() -> None:
+  """Registers RenderDoc DLL directories for Python 3.8+ on Windows."""
+  if not _is_windows() or not hasattr(os, "add_dll_directory"):
+    return
+  lib_name = _renderdoc_lib_filename()
+  raw_dirs = [os.environ.get("RENDERDOC_PYTHON_DIR", "")]
+  raw_dirs.extend(os.environ.get("PYTHONPATH", "").split(os.pathsep))
+  for candidate_dir in _candidate_renderdoc_dirs(raw_dirs):
+    if candidate_dir in _REGISTERED_WINDOWS_DLL_DIRS:
+      continue
+    try:
+      if (candidate_dir / lib_name).is_file():
+        _WINDOWS_DLL_HANDLES.append(os.add_dll_directory(str(candidate_dir)))
+        _REGISTERED_WINDOWS_DLL_DIRS.add(candidate_dir)
+    except OSError:
+      continue
+
+
 def _import_renderdoc():
+  _register_windows_dll_dirs()
   try:
     import renderdoc as rd  # type: ignore
 
     return rd
   except ImportError as exc:
+    expected = (
+        "renderdoc.pyd and renderdoc.dll"
+        if os.name == "nt"
+        else "renderdoc.so and librenderdoc.so"
+    )
     raise RuntimeError(
         "Could not import 'renderdoc' Python module. Ensure PYTHONPATH includes "
-        "the directory containing renderdoc.so and librenderdoc.so."
+        f"the directory containing {expected}."
     ) from exc
 
 
 def _find_librenderdoc(rd: Any) -> Path | None:
+  lib_name = _renderdoc_lib_filename()
+  raw_dirs: list[str] = []
   mod_file = getattr(rd, "__file__", None)
   if mod_file:
-    candidate = Path(mod_file).resolve().parent / "librenderdoc.so"
-    if candidate.is_file():
-      return candidate
-  for env_dir in os.environ.get("PYTHONPATH", "").split(os.pathsep):
-    if not env_dir:
+    try:
+      raw_dirs.append(str(Path(mod_file).resolve().parent))
+    except OSError:
+      pass
+  raw_dirs.append(os.environ.get("RENDERDOC_PYTHON_DIR", ""))
+  raw_dirs.extend(os.environ.get("PYTHONPATH", "").split(os.pathsep))
+  for candidate_dir in _candidate_renderdoc_dirs(raw_dirs):
+    candidate = candidate_dir / lib_name
+    try:
+      if candidate.is_file():
+        return candidate
+    except OSError:
       continue
-    candidate = Path(env_dir).expanduser().resolve() / "librenderdoc.so"
-    if candidate.is_file():
-      return candidate
   return None
 
 
 def _write_hermetic_vk_layer(tmp_dir: Path, librenderdoc: Path) -> Path:
-  """Writes a temporary Vulkan implicit layer manifest for librenderdoc.so."""
+  """Writes a temporary Vulkan implicit layer manifest for RenderDoc."""
   manifest = {
       "file_format_version": "1.1.2",
       "layer": {
@@ -162,10 +227,15 @@ def capture_frames(
       env_mods.append(mod)
 
     if lib_rd is not None:
-      _write_hermetic_vk_layer(tmp_layer_dir, lib_rd)
+      sibling_manifest = lib_rd.parent / "renderdoc.json"
+      if sibling_manifest.is_file():
+        layer_dir = lib_rd.parent
+      else:
+        _write_hermetic_vk_layer(tmp_layer_dir, lib_rd)
+        layer_dir = tmp_layer_dir
       _add_env(
           "VK_ADD_IMPLICIT_LAYER_PATH",
-          str(tmp_layer_dir),
+          str(layer_dir),
           rd.EnvMod.Append,
           rd.EnvSep.Platform,
       )
@@ -175,6 +245,7 @@ def capture_frames(
       icd = work_path / "vk_swiftshader_icd.json"
       if icd.is_file():
         _add_env("VK_ICD_FILENAMES", str(icd))
+        _add_env("VK_DRIVER_FILES", str(icd))
       vk_data = work_path / "vulkan-data"
       if vk_data.is_dir():
         _add_env(
@@ -248,6 +319,10 @@ def capture_frames(
         os.kill(pid, signal.SIGTERM)
       except OSError:
         pass
+      if os.name == "nt":
+        # On Windows, os.kill(SIGTERM) invokes TerminateProcess immediately;
+        # clear pid so finally cannot kill a recycled PID.
+        pid = 0
 
     kept = all_captures[skip_frames : skip_frames + count]
     discarded = all_captures[:skip_frames]
@@ -273,7 +348,7 @@ def capture_frames(
   finally:
     if pid:
       try:
-        os.kill(pid, signal.SIGKILL)
+        os.kill(pid, getattr(signal, "SIGKILL", signal.SIGTERM))
       except OSError:
         pass
     shutil.rmtree(tmp_layer_dir, ignore_errors=True)
