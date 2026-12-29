@@ -737,7 +737,8 @@ Future<void> _testHtmlReports() async {
 Future<void> _testWorkdirResolutionAndValidation() async {
   final tmpDir = Directory.systemTemp.createTempSync('profile_gpu_workdir_');
   try {
-    final exe = File('${tmpDir.path}/bin_under_test')..writeAsStringSync('');
+    final exe = File('${tmpDir.path}${Platform.pathSeparator}bin_under_test')
+      ..writeAsStringSync('');
     final prevCwd = Directory.current;
     try {
       Directory.current = tmpDir;

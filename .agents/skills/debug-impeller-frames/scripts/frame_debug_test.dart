@@ -972,15 +972,18 @@ Future<void> _testWindowsPortabilityHelpers() async {
   );
 
   // buildRenderDocBridgeEnv sets PYTHONUTF8=1 and both VK_ICD_FILENAMES + VK_DRIVER_FILES.
+  final icdPath = File(
+    '${Directory.systemTemp.path}${Platform.pathSeparator}vk_swiftshader_icd.json',
+  ).absolute.path;
   final bridgeEnv = host_env.buildRenderDocBridgeEnv(
     baseEnv: const {'HOME': '/tmp/none'},
-    icdPath: '/tmp/vk_swiftshader_icd.json',
+    icdPath: icdPath,
     isWindows: false,
   );
   _expect(
     bridgeEnv['PYTHONUTF8'] == '1' &&
-        bridgeEnv['VK_ICD_FILENAMES'] == '/tmp/vk_swiftshader_icd.json' &&
-        bridgeEnv['VK_DRIVER_FILES'] == '/tmp/vk_swiftshader_icd.json',
+        bridgeEnv['VK_ICD_FILENAMES'] == icdPath &&
+        bridgeEnv['VK_DRIVER_FILES'] == icdPath,
     'buildRenderDocBridgeEnv sets PYTHONUTF8 and both Vulkan ICD env vars',
   );
 
@@ -989,13 +992,13 @@ Future<void> _testWindowsPortabilityHelpers() async {
   final adaptersDir = '$scriptDir${Platform.pathSeparator}adapters';
   final pyTmp = Directory.systemTemp.createTempSync('rd_win_layout_');
   try {
-    final pyModules = Directory('${pyTmp.path}/x64/Release/pymodules')
+    final sep = Platform.pathSeparator;
+    final releaseDir = '${pyTmp.path}${sep}x64${sep}Release';
+    final pyModules = Directory('$releaseDir${sep}pymodules')
       ..createSync(recursive: true);
-    File('${pyTmp.path}/x64/Release/renderdoc.dll').writeAsStringSync('stub');
-    final pyRes = await Process.run('python3', <String>[
-      '-B',
-      '-c',
-      '''
+    File('$releaseDir${sep}renderdoc.dll').writeAsStringSync('stub');
+    final checkScript = File('${pyTmp.path}${sep}check_layout.py')
+      ..writeAsStringSync('''
 import os, sys
 from pathlib import Path
 sys.path.insert(0, sys.argv[1])
@@ -1013,7 +1016,12 @@ class FakeRd:
   __file__ = str(Path(sys.argv[2]) / "renderdoc.pyd")
 found = rb._find_librenderdoc(FakeRd())
 assert found is not None and found.name == "renderdoc.dll", f"expected renderdoc.dll, got {found}"
-''',
+''');
+    final pyCmd = host_env.resolvePythonCommand(isWindows: Platform.isWindows);
+    final pyRes = await Process.run(pyCmd.exe, <String>[
+      ...pyCmd.prefixArgs,
+      '-B',
+      checkScript.path,
       adaptersDir,
       pyModules.path,
     ]);
